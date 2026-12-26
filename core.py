@@ -144,13 +144,219 @@ def fetch(source):
         return [], type(exc).__name__
 
 
+from functools import lru_cache
+from datetime import datetime, timezone, timedelta
+
+# Добавочные формулировки не меняют сохранённые строки старых подписок.
+ALIASES = [
+    "смонтировать ролик,склеить видео,нарезка видео,монтаж клипа,монтажер,видео монтаж,video cutting,capcut,монтаж рилс,видеомонтажер",
+    "фирменный стиль,айдентика,брендбук,векторная графика,brand identity,graphic artist",
+    "разработать приложение,написать скрипт,создать бота,разработка сайта,разработка бота,software development",
+    "обработка фото,обработать фото,фотосессия,photo editing,lightroom",
+    "написать текст,текст для сайта,контент автор,автор статей,copywriter,редактор статей",
+    "вести соцсети,ведение канала,социальных сетей,social media manager",
+    "озвучить,озвучивание,записать голос,voice actor,dubbing",
+    "моушен,анимировать,2d анимация,motion designer",
+    "монтаж звука,обработка голоса,аудиодизайн,саундтрек,sound engineer",
+    "3д модел,трехмерная модель,3d моделирование,3d visualizer,3d modeling",
+    "съемка видео,снять видео,оператор камер,cameraman",
+    "сделать лендинг,макет сайта,вебдизайн,web designer",
+    "ux designer,ui designer,дизайн приложения,дизайн мобильного приложения",
+    "отрисовать персонажа,книжная графика,арт художник,нарисовать иллюстрацию",
+    "подготовить презентацию,оформить слайды,keynote,слайды для презентации",
+    "дизайн квартиры,дизайн помещения,дизайн проект квартиры",
+    "верстка лендинга,фронтенд,фронт энд,reactjs,vuejs",
+    "бэкенд,бекенд,бэк энд,серверная часть,разработка api,fastapi,django",
+    "ios разработчик,android разработчик,разработчик мобильных приложений,swift developer",
+    "тестировщик по,qa tester,qa специалист,тестирование сайта,тестирование приложения",
+    "девопс,инженер devops,системное администрирование,настроить сервер",
+    "аналитика данных,анализ данных,машинное обучение,искусственный интеллект,ml engineer",
+    "сео,поисковое продвижение,семантическое ядро,аудит сайта",
+    "контекстной рекламе,рекламная кампания,настройка рекламы,таргетированная реклама",
+    "карточку товара,инфографика для товара,вайлдберриз,озон,вб",
+    "перевести документ,перевод с английского,перевести с английского,перевод на русский,перевод на английский",
+    "специалист по продажам,отдел продаж,торговый представитель,sales executive",
+    "поддержка пользователей,поддержки клиентов,оператор поддержки,служба поддержки,helpdesk",
+    "управление проектами,менеджер продукта,проджект,project lead",
+    "подбор сотрудников,кадровик,поиск персонала,hr специалист,специалист по персоналу",
+]
+PRESETS = {q: i for i, (_, q) in enumerate(TOPICS)}
+
+
 def norm(s):
-    return s.lower().replace("ё", "е")
+    return s.casefold().replace("ё", "е")
+
+
+@lru_cache(maxsize=3500)
+def fold(s):
+    return " " + re.sub(r"[^\w+#]+", " ", norm(s).replace("_", " ")).strip() + " "
+
+
+def pieces(q):
+    return [s.strip() for s in q.split(",") if s.strip()]
+
+
+# Короткие слова требуют границ: java не должно срабатывать внутри javascript.
+@lru_cache(maxsize=1024)
+def pattern(query):
+    i = PRESETS.get(query)
+    words = pieces(query)
+    if i is not None:
+        words += pieces(ALIASES[i])
+    elif norm(query.strip()) in (
+        "видеомонтаж",
+        "видеомонтажер",
+        "видеомонтажёр",
+        "монтаж видео",
+        "монтажер",
+        "video editor",
+    ):
+        words += pieces(TOPICS[0][1]) + pieces(ALIASES[0])
+        i = 0
+    if i == 0:
+        words = [
+            w
+            for w in words
+            if norm(w) not in {"reels", "shorts", "рилс", "видеоролик", "смонтировать"}
+        ]
+    variants = []
+    for w in words:
+        tokens = fold(w).split()
+        if not tokens:
+            continue
+        parts = []
+        for t in tokens:
+            if len(t) >= 5 and re.fullmatch("[а-я]+", t):
+                root = re.sub(
+                    r"(иями|ами|ями|ого|ему|ому|ыми|ими|ах|ях|ов|ев|ые|ий|ая|ую|ой|ам|ом|ем|ы|а|я|у|е|и)$",
+                    "",
+                    t,
+                )
+                if len(root) < 4:
+                    root = t
+                parts.append(root + "[а-я]*")
+            elif (
+                i is not None
+                and len(t) >= 4
+                and t.isascii()
+                and t.isalpha()
+                and t not in ("java", "node", "data", "react")
+            ):
+                parts.append(re.escape(t) + "[a-z]*")
+            else:
+                parts.append(re.escape(t))
+        variants.append(" ".join(parts))
+    exp = (
+        r"(?<!\S)(?:" + "|".join(dict.fromkeys(variants)) + r")(?!\S)"
+        if variants
+        else r"(?!)"
+    )
+    return i, re.compile(exp)
+
+
+VIDEO = re.compile(
+    r"\b(?:видео\w*|клип\w*|ролик\w*|влог\w*|рилс\w*|шортс\w*|reels?|shorts?|youtube|ютуб\w*|подкаст\w*|фильм\w*|video|footage|тикток\w*)\b"
+)
+EDIT = re.compile(
+    r"\b(?:смонтир\w*|монтаж\w*|нарез\w*|скле\w*|отмонтир\w*|редактир\w*|edit\w*)\b"
+)
+INDUSTRY = re.compile(
+    r"\b(?:монтажник\w*|кабел\w*|электромонтаж\w*|трубопровод\w*|видеонаблюдени\w*|кондиционер\w*|металлоконструкц\w*|натяжных потолков|вентиляц\w*)\b"
+)
+
+
+def score(row, query):
+    return text_score(row[3], row[4], query)
+
+
+@lru_cache(maxsize=18000)
+def text_score(raw_title, raw_desc, query):
+    i, exp = pattern(query)
+    title, desc = fold(raw_title), fold(raw_desc)
+    h = exp.search(title)
+    if i == 0:
+        if re.search(
+            r"\b(?:рассылк[а-я]*|накрут[а-я]*|продвижени[а-я]*|раскрутк[а-я]*)\b", title
+        ) and not EDIT.search(title):
+            return 0
+        if INDUSTRY.search(title) or (
+            not h and INDUSTRY.search(desc) and not VIDEO.search(title)
+        ):
+            return 0
+        if VIDEO.search(title) and EDIT.search(title):
+            return 9
+        if h:
+            return 8
+        if VIDEO.search(title) and EDIT.search(desc[:160]):
+            return 6
+        if re.search(
+            r"\b(?:сделать|создать|собрать|создание|сделай|create|make)\b", title
+        ) and re.search(
+            r"\b(?:видеоролик[а-я]*|рилс[а-я]*|reels?|shorts?|видео)\b", title
+        ):
+            return 6
+        if any(
+            VIDEO.search(chunk) and EDIT.search(chunk)
+            for chunk in (desc[j : j + 100] for j in range(0, len(desc), 70))
+        ):
+            return 5
+        if exp.search(desc):
+            return 3
+        return 0
+    if h:
+        return 8
+    body = exp.search(desc)
+    if not body:
+        return 0
+    return 5 if body.start() < 110 else 2
 
 
 def match(row, query):
-    text = norm(row[3] + " " + row[4])
-    return any(t.strip() and t.strip() in text for t in norm(query).split(","))
+    return score(row, query) > 0
+
+
+def contains_exclusion(row, q):
+    txt = fold(row[3] + " " + row[4])
+    return any(fold(x) in txt for x in pieces(q) if fold(x).strip())
+
+
+def matches_any(row, queries):
+    return max((score(row, q) for q in queries), default=0)
+
+
+def fresh(row, ts):
+    if not 0 <= ts - row[2] < 86400:
+        return False
+    if row[1] == RUSSIA:
+        # Дата обновления старой вакансии не равна дате её создания.
+        return row[4].startswith(
+            "Создано " + time.strftime("%d.%m.%Y", time.localtime(ts))
+        )
+    return True
+
+
+def as_clock(n):
+    return f"{n//60:02}:{n%60:02}"
+
+
+def parse_clock(s):
+    if not re.fullmatch(r"(?:[01]?\d|2[0-3]):[0-5]\d", s):
+        raise ValueError
+    h, m = s.split(":")
+    return int(h) * 60 + int(m)
+
+
+def quiet_until(ts, start, end, zone):
+    if start == end:
+        return 0
+    minute = (ts // 60 + zone) % 1440
+    if (minute - start) % 1440 >= (end - start) % 1440:
+        return 0
+    return (ts // 60 + (end - minute) % 1440) * 60
+
+
+def utc_label(zone):
+    return "UTC" + ("+" if zone >= 0 else "−") + as_clock(abs(zone))
 
 
 class TelegramError(Exception):
@@ -202,11 +408,12 @@ def btn(label, action):
 
 
 MENU = [
-    [btn("Лента", "all:0"), btn("🔎 Поиск", "search")],
+    [btn("Лента", "all:0"), btn("🔥 За 24 ч", "fresh:0"), btn("🔎 Поиск", "search")],
     [btn("🎯 Специальности · 30", "topics")],
     [btn("Мои совпадения", "mine:0"), btn("⭐ Избранное", "fav:0")],
     [btn("Фильтры", "filters"), btn("Площадки", "status")],
     [btn("🔔 Подписки", "subs"), btn("Кабинет", "account")],
+    [btn("🌙 Тихие часы", "quiet")],
 ]
 HOME = [btn("‹ В меню", "home")]
 
@@ -232,6 +439,9 @@ class Radar:
         self.photo = False
         self.file_id = None
         self.db.executescript("""
+        CREATE TABLE IF NOT EXISTS options22(chat INTEGER PRIMARY KEY,start INTEGER DEFAULT 0,end INTEGER DEFAULT 0,zone INTEGER DEFAULT 300,excluded TEXT DEFAULT '',wake INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS seen22(chat INTEGER,job INTEGER,opened INTEGER,PRIMARY KEY(chat,job));
+        CREATE INDEX IF NOT EXISTS queue_due ON queue(due,chat);
         CREATE TABLE IF NOT EXISTS prefs(chat INTEGER PRIMARY KEY, lang TEXT DEFAULT 'any',kind TEXT DEFAULT 'all',job INTEGER DEFAULT 0,task INTEGER DEFAULT 0,unknown INTEGER DEFAULT 0,priority INTEGER DEFAULT 1,rate INTEGER DEFAULT 0,sent INTEGER DEFAULT 0,opened INTEGER DEFAULT 0,searches INTEGER DEFAULT 0,currency TEXT DEFAULT 'RUB');
         CREATE TABLE IF NOT EXISTS muted(chat INTEGER,name TEXT,PRIMARY KEY(chat,name));
         CREATE TABLE IF NOT EXISTS schedule(source TEXT PRIMARY KEY,due INTEGER);
@@ -263,6 +473,113 @@ class Radar:
             )
         )
 
+    def options22(self, c):
+        self.sql("INSERT OR IGNORE INTO options22(chat) VALUES(?)", (c,))
+        return self.sql(
+            "SELECT start,end,zone,excluded FROM options22 WHERE chat=?", (c,)
+        ).fetchone()
+
+    def quiet_screen(self, c):
+        start, end, zone, _ = self.options22(c)
+        enabled = start != end
+        label = as_clock(start) + " – " + as_clock(end) if enabled else "Выключены"
+        local = as_clock((now() // 60 + zone) % 1440)
+        text = f"🌙 <b>Тихие часы</b>   ·   {label}\n\nТвоё время   <b>{local}</b>   ·   {utc_label(zone)}\n\nНочью бот продолжит искать. Оповещения, которые пришлись на паузу, соберутся в одну подборку к её окончанию. Поиск и меню работают всегда."
+        buttons = [
+            [
+                btn("22:00 – 08:00", "sleep:1320:480"),
+                btn("23:00 – 07:00", "sleep:1380:420"),
+            ],
+            [btn("Свой интервал", "sleepedit"), btn("Часовой пояс", "zoneedit")],
+        ]
+        if enabled:
+            buttons.append([btn("Отключить тишину", "sleep:0:0")])
+        self.say(c, text, buttons + [[btn("Частота", "rates")], HOME])
+
+    def set_quiet(self, c, start, end, zone):
+        self.options22(c)
+        self.sql(
+            "UPDATE options22 SET start=?,end=?,zone=?,wake=0 WHERE chat=?",
+            (start, end, zone, c),
+        )
+        self.quiet_screen(c)
+
+    def adjust(self, c, a, text, mode):
+        start, end, zone, excluded = self.options22(c)
+        if a == "quiet":
+            return self.quiet_screen(c)
+        if a in ("sleep:1320:480", "sleep:1380:420", "sleep:0:0"):
+            _, s, e = a.split(":")
+            return self.set_quiet(c, int(s), int(e), zone)
+        if a == "sleepedit":
+            self.sql("UPDATE users SET mode='sleepedit' WHERE chat=?", (c,))
+            return self.say(
+                c,
+                "Напиши начало и конец паузы по своему времени, например <code>23:30-08:15</code>.",
+                [[btn("Отмена", "quiet")]],
+            )
+        if a == "zoneedit":
+            self.sql("UPDATE users SET mode='zoneedit' WHERE chat=?", (c,))
+            return self.say(
+                c,
+                "Укажи сдвиг относительно UTC, например <code>+3</code>, <code>+5</code> или <code>+05:30</code>. При переходе на летнее время измени его вручную.",
+                [
+                    [btn("Москва · +3", "tz:180"), btn("Екатеринбург · +5", "tz:300")],
+                    [btn("Назад", "quiet")],
+                ],
+            )
+        if a in ("tz:180", "tz:300"):
+            return self.set_quiet(c, start, end, int(a.split(":")[1]))
+        if a == "exclude":
+            self.sql("UPDATE users SET mode='exclude' WHERE chat=?", (c,))
+            return self.say(
+                c,
+                "<b>Исключить из выдачи</b>\nСейчас   "
+                + esc(excluded or "нет исключений")
+                + "\n\nВведи слова или фразы через запятую. Например, <code>стажировка, без оплаты, казино</code>. Новый список заменит старый.",
+                [[btn("Очистить", "noexclude"), btn("Назад", "filters")]],
+            )
+        if a == "noexclude" or mode == "exclude" and not a:
+            val = "" if a else ", ".join(pieces(text))
+            if len(val) > 200 or len(pieces(val)) > 16:
+                self.sql("UPDATE users SET mode='exclude' WHERE chat=?", (c,))
+                return self.say(
+                    c,
+                    "Максимум 16 фраз и 200 символов. Попробуй ещё раз.",
+                    [[btn("Отмена", "filters")]],
+                )
+            self.sql("UPDATE options22 SET excluded=? WHERE chat=?", (val, c))
+            return self.filters(c)
+        try:
+            v = (
+                text.replace(" ", "")
+                .replace("–", "-")
+                .replace("—", "-")
+                .replace("−", "-")
+            )
+            if mode == "sleepedit":
+                s, e = map(parse_clock, v.split("-"))
+                if s == e:
+                    raise ValueError
+                return self.set_quiet(c, s, e, zone)
+            m = re.fullmatch(
+                r"([+-]?)(\d{1,2})(?::([0-5]\d))?", v.upper().removeprefix("UTC")
+            )
+            if not m:
+                raise ValueError
+            z = (int(m[2]) * 60 + int(m[3] or 0)) * (-1 if m[1] == "-" else 1)
+            if not -720 <= z <= 840:
+                raise ValueError
+            return self.set_quiet(c, start, end, z)
+        except ValueError:
+            self.sql("UPDATE users SET mode=? WHERE chat=?", (mode, c))
+            example = "23:00-08:00" if mode == "sleepedit" else "+5"
+            return self.say(
+                c,
+                "Проверь формат. Пример   <code>" + example + "</code>",
+                [[btn("Отмена", "quiet")]],
+            )
+
     def listing(self, c, query="", only_matches=False):
         muted = self.muted(c)
         p = self.pref(c)
@@ -271,20 +588,28 @@ class Radar:
             if only_matches
             else []
         )
-        rows = [
-            r
-            for r in self.sql(
-                "SELECT url,source,stamp,title,body,id FROM jobs WHERE stamp>=? ORDER BY stamp DESC,id DESC",
-                (now() - 604800,),
-            )
-            if r[1] not in muted
-            and accept(r, p)
-            and (not query or match(r, query))
-            and (not only_matches or any(match(r, q) for q in subs))
-        ]
-        if p["priority"]:
-            rows.sort(key=order)
-        return rows
+        excluded = self.options22(c)[3]
+        rows = []
+        ts = now()
+        queries = subs if only_matches else ([query] if query else [])
+        for r in self.sql(
+            "SELECT url,source,stamp,title,body,id FROM jobs WHERE stamp>=? ORDER BY stamp DESC,id DESC",
+            (ts - 604800,),
+        ):
+            if (
+                r[1] in muted
+                or not accept(r, p)
+                or (excluded and contains_exclusion(r, excluded))
+            ):
+                continue
+            rank = matches_any(r, queries)
+            if (only_matches or query) and not rank:
+                continue
+            priority = order(r)[:2] if p["priority"] else ()
+            key = ((-rank, not fresh(r, ts)) if queries else ()) + priority + (-r[2],)
+            rows.append((key, r))
+        rows.sort(key=lambda item: item[0])
+        return [r for _, r in rows]
 
     def home(self, c):
         count = len(self.listing(c))
@@ -371,6 +696,7 @@ class Radar:
             [btn("Зарплата • " + minimum("job"), "amount:job")],
             [btn(mark(p["unknown"], "Без суммы или в другой валюте"), "unknown")],
             [btn(mark(p["priority"], "Сначала российские площадки"), "priority")],
+            [btn(f"Исключить слова · {len(pieces(self.options22(c)[3]))}", "exclude")],
             [btn("Площадки", "status"), btn("Сбросить", "reset")],
             [btn(f"Показать результаты · {len(self.listing(c))}", "all:0")],
             HOME,
@@ -414,7 +740,8 @@ class Radar:
         return self.say(
             c,
             "<b>Частота уведомлений</b>\n\n«Сразу» — отдельная карточка после проверки площадки. По расписанию — одна подборка за выбранный интервал, если появились совпадения. Отсчёт идёт от первого совпадения.\n\nВыбор интервала возобновит уведомления.",
-            [options[j : j + 2] for j in range(0, len(options), 2)] + [HOME],
+            [options[j : j + 2] for j in range(0, len(options), 2)]
+            + [[btn("🌙 Тихие часы", "quiet")], HOME],
         )
 
     def panel(self, c, a):
@@ -488,6 +815,7 @@ class Radar:
                 (source,),
             ).fetchall()
             prefs = {c: self.pref(c) for c, _ in subs}
+            excluded = {c: self.options22(c)[3] for c in prefs}
             for row in rows:
                 if row[2] < now() - 7 * 86400:
                     continue
@@ -506,7 +834,13 @@ class Radar:
                 ):
                     continue
                 for chat, q in subs:
-                    if match(row, q) and accept(row, prefs[chat]):
+                    if (
+                        match(row, q)
+                        and accept(row, prefs[chat])
+                        and not (
+                            excluded[chat] and contains_exclusion(row, excluded[chat])
+                        )
+                    ):
                         period = prefs[chat]["rate"]
                         due = 0
                         if period:
@@ -527,6 +861,10 @@ class Radar:
             self.sql(
                 "DELETE FROM jobs WHERE stamp<? AND id NOT IN (SELECT job FROM fav)",
                 (now() - 7 * 86400,),
+            )
+
+            self.sql(
+                "DELETE FROM seen22 WHERE NOT EXISTS(SELECT 1 FROM jobs WHERE jobs.id=seen22.job)"
             )
 
     def say(self, c, text, keys=None):
@@ -558,8 +896,10 @@ class Radar:
     def card(self, c, row, extra=None, heading="", back=""):
         url, source, stamp, title, body, j = row
         self.pref(c)
-        if "Новое совпадение" not in heading:
-            self.sql("UPDATE prefs SET opened=opened+1 WHERE chat=?", (c,))
+        interactive = "Новое совпадение" not in heading
+        seen = self.sql(
+            "SELECT 1 FROM seen22 WHERE chat=? AND job=?", (c, j)
+        ).fetchone()
         saved = self.sql("SELECT 1 FROM fav WHERE chat=? AND job=?", (c, j)).fetchone()
         action = ("un:" if saved else "save:") + str(j) + ("|" + back if back else "")
         keys = [
@@ -568,17 +908,33 @@ class Radar:
                 btn("★ Убрать" if saved else "☆ Сохранить", action),
             ]
         ]
-        date = time.strftime("%d.%m · %H:%M", time.localtime(stamp))
+        zone = self.options22(c)[2]
+        date = time.strftime("%d.%m · %H:%M", time.gmtime(stamp + zone * 60))
+        badges = []
+        if fresh(row, now()):
+            badges.append("🔥 Свежее")
+        if seen:
+            badges.append("✓ Просмотрено")
+        if badges:
+            heading += "   ·   ".join(badges) + "\n"
         kind = "🟢 Заказ" if source in PROJECTS else "🔹 Вакансия"
         text = heading + f"{kind}  ·  <b>{esc(source)}</b>\n\n<b>{esc(title)}</b>"
         pay, unit = amount(source, title, body)
-        if pay:
+        if pay and not re.search(
+            r"₽|руб\b|\b(?:usd|uah|eur|rub)\b|\d(?:usd|uah|eur|rub)", title, re.I
+        ):
             text += (
                 "\n<b>"
                 + (rub(pay) if unit == "RUB" else f"{pay} {unit}")
                 + "</b>  ·  сумма в объявлении"
             )
         if body:
+            body = re.sub(
+                r"^([^\n]{1,36} / [^\n]{1,36}) / (Видеомонтаж|Видеосъемка|Фотография|Дизайн)\s+",
+                r"\1 / \2\n\n",
+                body,
+                flags=re.I,
+            )
             excerpt = (
                 body
                 if len(body) <= 370
@@ -587,6 +943,9 @@ class Radar:
             text += "\n\n" + esc(excerpt)
         verb = "Обновлено" if source == RUSSIA else "Опубликовано"
         self.say(c, text + f"\n\n<i>{verb} {date}</i>", keys + (extra or []) + [HOME])
+        if interactive:
+            self.sql("INSERT OR IGNORE INTO seen22 VALUES(?,?,?)", (c, j, now()))
+            self.sql("UPDATE prefs SET opened=opened+1 WHERE chat=?", (c,))
 
     def results(self, c, mode, n):
         q = self.sql("SELECT query FROM users WHERE chat=?", (c,)).fetchone()[0]
@@ -597,10 +956,13 @@ class Radar:
             ).fetchall()
         else:
             rows = self.listing(c, q if mode == "find" else "", mode == "mine")
+        if mode == "fresh":
+            rows = [r for r in rows if fresh(r, now())]
         pretty = {s: n for n, s in TOPICS}.get(q, q)
         label = {
             "fav": "⭐ Избранное",
             "all": "Лента",
+            "fresh": "🔥 За 24 часа",
             "mine": "Мои совпадения",
             "find": "🔎 " + esc(pretty),
         }[mode]
@@ -671,6 +1033,9 @@ class Radar:
             "/stop": "pause",
             "/delete": "delete",
             "/jobs": "all:0",
+            "/fresh": "fresh:0",
+            "/quiet": "quiet",
+            "/exclude": "exclude",
             "/topics": "topics",
             "/sources": "status",
         }.get(text, "")
@@ -698,11 +1063,28 @@ class Radar:
             return self.say(c, "Этот поиск уже завершён. Напиши слова снова.", MENU)
         i = int(val) if val.isdigit() and len(val) < 16 else 0
         p = self.pref(c)
+        if a in (
+            "quiet",
+            "sleepedit",
+            "zoneedit",
+            "exclude",
+            "noexclude",
+            "sleep:1320:480",
+            "sleep:1380:420",
+            "sleep:0:0",
+            "tz:180",
+            "tz:300",
+        ) or (
+            not a
+            and mode in ("sleepedit", "zoneedit", "exclude")
+            and not text.startswith("/")
+        ):
+            return self.adjust(c, a, text, mode)
         if text == "/health" and not a:
             if c != owner():
                 return self.say(c, "Проверка доступна владельцу.")
             lines = [
-                f"<b>Радар · облако</b>",
+                f"<b>Радар 2.2 · облако</b>",
                 "Работает с "
                 + time.strftime("%d.%m %H:%M", time.localtime(self.started)),
                 "Время сервера " + time.strftime("%d.%m %H:%M"),
@@ -731,6 +1113,7 @@ class Radar:
             return self.rates(c)
         if op == "rate" and i in RATES:
             self.sql("UPDATE prefs SET rate=? WHERE chat=?", (i, c))
+            self.sql("UPDATE options22 SET wake=0 WHERE chat=?", (c,))
             self.sql("UPDATE users SET enabled=1 WHERE chat=?", (c,))
             self.sql("UPDATE queue SET due=? WHERE chat=?", (now() + i, c))
             return self.rates(c)
@@ -752,6 +1135,7 @@ class Radar:
                 (c,),
             )
             self.sql("DELETE FROM muted WHERE chat=?", (c,))
+            self.sql("UPDATE options22 SET excluded='' WHERE chat=?", (c,))
             return self.filters(c)
         if op == "amount" and value in ("job", "task"):
             self.sql("UPDATE users SET mode=? WHERE chat=?", (value, c))
@@ -793,7 +1177,16 @@ class Radar:
                 [[btn("Да, удалить", "erase")], HOME],
             )
         if a == "erase":
-            for t in ["users", "queue", "fav", "subs", "muted", "prefs"]:
+            for t in [
+                "users",
+                "queue",
+                "fav",
+                "subs",
+                "muted",
+                "prefs",
+                "options22",
+                "seen22",
+            ]:
                 self.sql("DELETE FROM " + t + " WHERE chat=?", (c,))
             return self.say(c, "Данные удалены. Для возврата отправь /start.")
         if a == "topics" or op == "group":
@@ -861,7 +1254,7 @@ class Radar:
                 + "\n\nНажми на площадку, чтобы включить или убрать её из поиска и уведомлений. Галочка означает, что источник выбран.",
                 [keys[j : j + 2] for j in range(0, len(keys), 2)] + [HOME],
             )
-        if op in ("fav", "all", "find", "mine"):
+        if op in ("fav", "all", "find", "mine", "fresh"):
             return self.results(c, op, i)
         if op in ("save", "un"):
             if op == "save":
@@ -870,7 +1263,7 @@ class Radar:
                 )
             else:
                 self.sql("DELETE FROM fav WHERE chat=? AND job=?", (c, i))
-            if re.fullmatch(r"(fav|all|find|mine):\d{1,8}", back):
+            if re.fullmatch(r"(fav|all|find|mine|fresh):\d{1,8}", back):
                 part, num = back.split(":")
                 return self.results(c, part, int(num))
             row = self.sql(
@@ -888,6 +1281,7 @@ class Radar:
             a = "subs"
         if a in ("pause", "resume"):
             self.sql("UPDATE users SET enabled=? WHERE chat=?", (int(a == "resume"), c))
+            self.sql("UPDATE options22 SET wake=0 WHERE chat=?", (c,))
             if a == "pause":
                 self.sql("DELETE FROM queue WHERE chat=?", (c,))
             a = "subs"
@@ -939,13 +1333,23 @@ class Radar:
         if self.meta("hold"):
             return
         pending = self.sql(
-            "SELECT chat,job FROM queue WHERE due<=? ORDER BY due,job LIMIT 1", (now(),)
+            "SELECT q.chat,q.job FROM queue q LEFT JOIN options22 o USING(chat) WHERE due<=? AND coalesce(o.wake,0)<=? ORDER BY due,job LIMIT 1",
+            (now(), now()),
         ).fetchone()
         if not pending:
             return
         c, j = pending
         with self.db:
+            start, end, zone, excluded = self.options22(c)
+            wake = quiet_until(now(), start, end, zone)
+            if wake:
+                self.sql("UPDATE options22 SET wake=? WHERE chat=?", (wake, c))
+                return
+            delayed = self.sql(
+                "SELECT wake FROM options22 WHERE chat=?", (c,)
+            ).fetchone()[0]
             p = self.pref(c)
+            digest = bool(p["rate"] or delayed)
             muted = self.muted(c)
             subs = [
                 s
@@ -956,20 +1360,33 @@ class Radar:
             ]
             sql = "SELECT url,source,stamp,title,body,id FROM jobs JOIN queue ON job=id WHERE chat=? AND due<=?"
             rows = self.sql(
-                sql + (" ORDER BY stamp DESC" if p["rate"] else " AND id=?"),
-                (c, now()) if p["rate"] else (c, now(), j),
+                sql + (" ORDER BY stamp DESC" if digest else " AND id=?"),
+                (c, now()) if digest else (c, now(), j),
             ).fetchall()
+            viewed = {
+                x[0] for x in self.sql("SELECT job FROM seen22 WHERE chat=?", (c,))
+            }
             valid = [
                 r
                 for r in rows
-                if r[1] not in muted and accept(r, p) and any(match(r, q) for q in subs)
+                if r[5] not in viewed
+                and r[1] not in muted
+                and accept(r, p)
+                and not (excluded and contains_exclusion(r, excluded))
+                and matches_any(r, subs)
             ]
-            if p["priority"]:
-                valid.sort(key=order)
+            valid.sort(
+                key=lambda r: (
+                    -matches_any(r, subs),
+                    order(r) if p["priority"] else (-r[2],),
+                )
+            )
             if valid:
                 try:
-                    if p["rate"]:
+                    if digest:
                         lines = [f"<b>🔔 Новых совпадений · {len(valid)}</b>"]
+                        if delayed:
+                            lines.append("🌙 За тихие часы")
                         for r in valid[:6]:
                             lines.append(
                                 f'• <a href="{esc(r[0])}">{esc(r[3][:90])}</a> · {esc(r[1])}'
@@ -992,6 +1409,8 @@ class Radar:
                             (now() + e.delay, c, now()),
                         )
                         return
+            if delayed:
+                self.sql("UPDATE options22 SET wake=0 WHERE chat=?", (c,))
             self.sql(
                 "DELETE FROM queue WHERE chat=? AND job NOT IN (SELECT id FROM jobs)",
                 (c,),
@@ -1027,7 +1446,8 @@ class Radar:
                 busy = (
                     tasks
                     or self.sql(
-                        "SELECT 1 FROM queue WHERE due<=?", (now() + 3,)
+                        "SELECT 1 FROM queue LEFT JOIN options22 USING(chat) WHERE due<=? AND coalesce(wake,0)<=? LIMIT 1",
+                        (now() + 3, now() + 3),
                     ).fetchone()
                 )
                 batch = self.api(
