@@ -57,8 +57,241 @@ from settings import CURRENCIES, amount
 BANNER = Path(__file__).with_name("banner.png")
 
 
+# Выгрузка Office без внешних пакетов. Все файлы создаются в памяти.
+from io import BytesIO
+from zipfile import ZipFile, ZIP_DEFLATED
+
+OFFICE_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+MIME23 = {
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+}
+PER_FILE = 500
+PAGE = 5
+
+
+def xml23(v):
+    return esc(
+        re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]", "", str(v))
+    )
+
+
+def brief(text, limit):
+    t = " ".join(text.split())
+    if len(t) <= limit:
+        return t
+    part = t[: limit - 1].rsplit(" ", 1)[0]
+    return (part if len(part) > limit * 0.63 else t[: limit - 1]).rstrip(",. ") + "…"
+
+
+def snippet23(r, n):
+    body = r[4].strip()
+    if "\n" in body and r[1] != RUSSIA:
+        head, body = body.split("\n", 1)
+        body = body.strip() or head
+    if r[1] == "FL.ru":
+        body = re.sub(
+            r"^(?:[^/\n]{1,45}\s*/\s*){2}(?:Видеомонтаж|Видеосъёмка|Дизайн|Копирайтинг)\s+",
+            "",
+            body,
+            flags=re.I,
+        )
+    return brief(body, n) or "Подробности на площадке"
+
+
+def meta23(r, zone):
+    url, site, stamp, title, body, j = r
+    when = time.strftime("%d.%m.%Y %H:%M", time.gmtime(stamp + zone * 60))
+    pay, unit = amount(site, title, body)
+    cash = (
+        (rub(pay) if unit == "RUB" else f"{pay:,} {unit}".replace(",", " "))
+        if pay
+        else ""
+    )
+    kind = "Заказ" if site in PROJECTS else "Вакансия"
+    return when, kind, pay, unit, cash
+
+
+def rels23(records):
+    body = []
+    for rid, typ, target in records:
+        mode = ' TargetMode="External"' if typ == "hyperlink" else ""
+        body.append(
+            f'<Relationship Id="rId{rid}" Type="{OFFICE_NS}/{typ}" Target="{xml23(target)}"{mode}/>'
+        )
+    return (
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        + "".join(body)
+        + "</Relationships>"
+    )
+
+
+def package23(main, files, types):
+    out = BytesIO()
+    with ZipFile(out, "w", compression=ZIP_DEFLATED, compresslevel=3) as archive:
+        overrides = "".join(
+            f'<Override PartName="/{path}" ContentType="{mime}"/>'
+            for path, mime in types.items()
+        )
+        archive.writestr(
+            "[Content_Types].xml",
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>'
+            + overrides
+            + "</Types>",
+        )
+        archive.writestr("_rels/.rels", rels23([(1, "officeDocument", main)]))
+        for path, data in files.items():
+            archive.writestr(path, data)
+    return out.getvalue()
+
+
+def excel23(rows, zone, seen, heading, offset):
+    ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    workbook = f'<workbook xmlns="{ns}" xmlns:r="{OFFICE_NS}"><sheets><sheet name="Радар" sheetId="1" r:id="rId1"/></sheets></workbook>'
+    fonts = [
+        ("1E3537", 11, False),
+        ("FFFFFF", 12, True),
+        ("B5FF72", 15, True),
+        ("016A61", 11, True),
+    ]
+    fxml = "".join(
+        f'<font>{"<b/>" if bold else ""}<sz val="{n}"/><color rgb="FF{color}"/><name val="Calibri"/></font>'
+        for color, n, bold in fonts
+    )
+    fills = "".join(
+        f'<fill><patternFill patternType="solid"><fgColor rgb="FF{color}"/><bgColor indexed="64"/></patternFill></fill>'
+        for color in ["10282D", "11645B", "FFFFFF", "F0F7F5"]
+    )
+    formats = [(0, 0, 0), (2, 2, 0), (1, 3, 0)]
+    for fill in (4, 5):
+        formats.extend([(0, fill, 0), (3, fill, 0), (0, fill, 3), (0, fill, 164)])
+    xf = "".join(
+        f'<xf numFmtId="{fmt}" fontId="{font}" fillId="{fill}" borderId="0" xfId="0" applyAlignment="1" applyFont="1" applyFill="1" applyNumberFormat="1"><alignment vertical="center" wrapText="1"/></xf>'
+        for font, fill, fmt in formats
+    )
+    styles = f'<styleSheet xmlns="{ns}"><numFmts count="1"><numFmt numFmtId="164" formatCode="dd.mm.yyyy hh:mm"/></numFmts><fonts count="4">{fxml}</fonts><fills count="6"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>{fills}</fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="{len(formats)}">{xf}</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>'
+
+    def cell(ref, val, sty):
+        if isinstance(val, (int, float)):
+            return f'<c r="{ref}" s="{sty}"><v>{val}</v></c>'
+        return f'<c r="{ref}" s="{sty}" t="inlineStr"><is><t xml:space="preserve">{xml23(val or "")}</t></is></c>'
+
+    cols = "".join(
+        f'<col min="{k}" max="{k}" width="{w}" customWidth="1"/>'
+        for k, w in enumerate((8, 44, 17, 15, 12, 23, 22, 66, 19), 1)
+    )
+    labels = [
+        "№",
+        "Название ↗",
+        "Тип",
+        "Сумма",
+        "Валюта",
+        "Площадка",
+        "Дата и время",
+        "Краткое описание",
+        "Просмотрено",
+    ]
+    data = [
+        '<row r="1" ht="35" customHeight="1">'
+        + cell("A1", "   РАДАР     /     " + brief(heading, 95), 1)
+        + "</row>",
+        '<row r="2" ht="26" customHeight="1">'
+        + "".join(cell(chr(65 + k) + "2", v, 2) for k, v in enumerate(labels))
+        + "</row>",
+    ]
+    links = []
+    refs = []
+    for k, r in enumerate(rows):
+        url, site, stamp, title, body, j = r
+        _, kind, pay, unit, _ = meta23(r, zone)
+        values = [
+            offset + k + 1,
+            title,
+            kind,
+            pay or "",
+            unit or "",
+            site,
+            round((stamp + zone * 60) / 86400 + 25569, 9),
+            snippet23(r, 270),
+            "Да" if j in seen else "Нет",
+        ]
+        base = 3 + 4 * (k % 2)
+        idx = k + 3
+        cells = "".join(
+            cell(chr(65 + m) + str(idx), v, base + {1: 1, 3: 2, 6: 3}.get(m, 0))
+            for m, v in enumerate(values)
+        )
+        data.append(f'<row r="{idx}" ht="120" customHeight="1">{cells}</row>')
+        links.append(
+            f'<hyperlink ref="B{idx}" r:id="rId{k+1}" tooltip="Открыть на площадке"/>'
+        )
+        refs.append((k + 1, "hyperlink", url))
+    last = len(rows) + 2
+    sheet = f'<worksheet xmlns="{ns}" xmlns:r="{OFFICE_NS}"><dimension ref="A1:I{last}"/><sheetViews><sheetView workbookViewId="0" showGridLines="0"><pane xSplit="2" ySplit="2" topLeftCell="C3" activePane="bottomRight" state="frozen"/></sheetView></sheetViews><cols>{cols}</cols><sheetData>{"".join(data)}</sheetData><autoFilter ref="A2:I{last}"/><mergeCells count="1"><mergeCell ref="A1:I1"/></mergeCells><hyperlinks>{"".join(links)}</hyperlinks></worksheet>'
+    root = "xl/workbook.xml"
+    sheetpath = "xl/worksheets/sheet1.xml"
+    prefix = "application/vnd.openxmlformats-officedocument.spreadsheetml."
+    return package23(
+        root,
+        {
+            root: workbook,
+            "xl/_rels/workbook.xml.rels": rels23(
+                [(1, "worksheet", "worksheets/sheet1.xml"), (2, "styles", "styles.xml")]
+            ),
+            "xl/styles.xml": styles,
+            sheetpath: sheet,
+            "xl/worksheets/_rels/sheet1.xml.rels": rels23(refs),
+        },
+        {
+            root: MIME23["xlsx"] + ".main+xml",
+            sheetpath: prefix + "worksheet+xml",
+            "xl/styles.xml": prefix + "styles+xml",
+        },
+    )
+
+
+def word23(rows, zone, seen, heading, offset):
+    ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+    def para(text, size, color, bold=False, keep=False, link=0, before=0):
+        run = f'<w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/>{"<w:b/>" if bold else ""}<w:color w:val="{color}"/><w:sz w:val="{size}"/></w:rPr><w:t xml:space="preserve">{xml23(text)}</w:t></w:r>'
+        if link:
+            run = f'<w:hyperlink r:id="rId{link}">{run}</w:hyperlink>'
+        return f'<w:p><w:pPr>{"<w:keepNext/>" if keep else ""}<w:keepLines/><w:spacing w:before="{before}" w:after="65" w:line="265" w:lineRule="auto"/></w:pPr>{run}</w:p>'
+
+    parts = [
+        para("РАДАР    /    РАБОТА И ФРИЛАНС", 19, "007767", True, True),
+        para(heading, 29, "152F37", True, True),
+    ]
+    refs = []
+    for k, r in enumerate(rows, 1):
+        url, site, stamp, title, body, j = r
+        when, kind, _, _, cash = meta23(r, zone)
+        line = "   ·   ".join(
+            x for x in (kind, site, when, cash, "Просмотрено" if j in seen else "") if x
+        )
+        parts.extend(
+            [
+                para(line, 19, "47626D", False, True, before=190),
+                para(f"{offset+k}.  {title}", 25, "132D36", True, True, link=k),
+                para(snippet23(r, 380), 22, "253F47", False, True),
+                para("Открыть на площадке  →", 20, "007263", True, link=k),
+            ]
+        )
+        refs.append((k, "hyperlink", url))
+    doc = f'<w:document xmlns:w="{ns}" xmlns:r="{OFFICE_NS}"><w:body>{"".join(parts)}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1100" w:bottom="1080" w:left="1200" w:right="1200" w:header="600" w:footer="600" w:gutter="0"/></w:sectPr></w:body></w:document>'
+    main = "word/document.xml"
+    return package23(
+        main,
+        {main: doc, "word/_rels/document.xml.rels": rels23(refs)},
+        {main: MIME23["docx"] + ".main+xml"},
+    )
+
+
 def payload(args):
-    if not isinstance(args.get("photo"), Path):
+    if not isinstance(args.get("photo"), Path) and not isinstance(
+        args.get("document"), tuple
+    ):
         return json.dumps(args).encode(), "application/json"
     import secrets
 
@@ -68,7 +301,14 @@ def payload(args):
         data.extend(
             f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"'.encode()
         )
-        if k == "photo":
+        if k == "document":
+            filename, content = v
+            mime = MIME23[filename.split(".")[-1]]
+            data.extend(
+                f'; filename="{filename}"\r\nContent-Type: {mime}\r\n\r\n'.encode()
+            )
+            data.extend(content)
+        elif k == "photo":
             data.extend(b'; filename="radar.png"\r\nContent-Type: image/png\r\n\r\n')
             data.extend(v.read_bytes())
         else:
@@ -439,6 +679,9 @@ class Radar:
         self.photo = False
         self.file_id = None
         self.db.executescript("""
+        CREATE TABLE IF NOT EXISTS lists23(id INTEGER PRIMARY KEY AUTOINCREMENT,chat INTEGER,created INTEGER,mode TEXT,title TEXT,query TEXT,ids TEXT);
+        CREATE INDEX IF NOT EXISTS list_user23 ON lists23(chat,id);
+        CREATE INDEX IF NOT EXISTS list_time23 ON lists23(created);
         CREATE TABLE IF NOT EXISTS options22(chat INTEGER PRIMARY KEY,start INTEGER DEFAULT 0,end INTEGER DEFAULT 0,zone INTEGER DEFAULT 300,excluded TEXT DEFAULT '',wake INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS seen22(chat INTEGER,job INTEGER,opened INTEGER,PRIMARY KEY(chat,job));
         CREATE INDEX IF NOT EXISTS queue_due ON queue(due,chat);
@@ -863,6 +1106,7 @@ class Radar:
                 (now() - 7 * 86400,),
             )
 
+            self.sql("DELETE FROM lists23 WHERE created<?", (now() - 86400,))
             self.sql(
                 "DELETE FROM seen22 WHERE NOT EXISTS(SELECT 1 FROM jobs WHERE jobs.id=seen22.job)"
             )
@@ -948,6 +1192,210 @@ class Radar:
             self.sql("UPDATE prefs SET opened=opened+1 WHERE chat=?", (c,))
 
     def results(self, c, mode, n):
+        if mode == "fav":
+            return self.classic(c, mode, n)
+        q = (
+            self.sql("SELECT query FROM users WHERE chat=?", (c,)).fetchone()[0]
+            if mode == "find"
+            else ""
+        )
+        rows = self.listing(c, q, mode in ("mine", "recentmine"))
+        ts = now()
+        if mode in ("fresh", "recentmine"):
+            rows = [r for r in rows if fresh(r, ts)]
+        pretty = {s: n for n, s in TOPICS}.get(q, q)
+        label = {
+            "fresh": "🔥 За 24 часа",
+            "recentmine": "🎯 Мои за 24 часа",
+            "mine": "Мои совпадения",
+            "find": "🔎 " + brief(pretty, 80),
+            "all": "Лента",
+        }[mode]
+        if not rows:
+            note = "Пока совпадений нет. Попробуй изменить запрос или фильтры."
+            extra = self.follow23(q) if q else []
+            if mode == "recentmine":
+                extra += [
+                    [btn("Все свежие", "fresh:0"), btn("Специальности", "topics")]
+                ]
+            return self.say(c, f"<b>{esc(label)}</b>\n\n{note}", extra + MENU)
+        if mode == "all" and n > 0:
+            return self.classic(c, mode, n)
+        # Фиксируем порядок по ID. Данные карточек остаются только в jobs.
+        self.sql("DELETE FROM lists23 WHERE created<?", (ts - 86400,))
+        self.sql(
+            "DELETE FROM lists23 WHERE chat=? AND id NOT IN (SELECT id FROM lists23 WHERE chat=? ORDER BY id DESC LIMIT 5)",
+            (c, c),
+        )
+        sid = self.sql(
+            "INSERT INTO lists23(chat,created,mode,title,query,ids) VALUES(?,?,?,?,?,?)",
+            (
+                c,
+                ts,
+                mode,
+                label,
+                q,
+                json.dumps([r[5] for r in rows], separators=(",", ":")),
+            ),
+        ).lastrowid
+        return self.pages23(c, "pg", sid, 0)
+
+    def follow23(self, q):
+        return (
+            [[btn("🔔 Подписаться на запрос", "follow:" + str(zlib.crc32(q.encode())))]]
+            if q
+            else []
+        )
+
+    def fetch23(self, ids):
+        byid = {}
+        for start in range(0, len(ids), 400):
+            chunk = ids[start : start + 400]
+            refs = ",".join("?" for _ in chunk)
+            for r in self.sql(
+                f"SELECT url,source,stamp,title,body,id FROM jobs WHERE id IN ({refs})",
+                chunk,
+            ):
+                byid[r[5]] = r
+        return [byid[j] for j in ids if j in byid]
+
+    def pages23(self, c, action, sid, pos):
+        snap = self.sql(
+            "SELECT created,mode,title,query,ids FROM lists23 WHERE id=? AND chat=? AND created>=?",
+            (sid, c, now() - 86400),
+        ).fetchone()
+        if not snap:
+            return self.say(
+                c, "Список устарел. Открой свежую подборку или повтори поиск.", MENU
+            )
+        created, mode, label, q, encoded = snap
+        ids = json.loads(encoded)
+        total = len(ids)
+        if pos >= total:
+            return self.say(c, "Страница недоступна. Обнови подборку.", MENU)
+        if action == "refresh":
+            if q:
+                self.sql("UPDATE users SET query=? WHERE chat=?", (q, c))
+            return self.results(c, mode, 0)
+        zone = self.options22(c)[2]
+        seen = {j for j, in self.sql("SELECT job FROM seen22 WHERE chat=?", (c,))}
+
+        def cb(key, index):
+            return f"{key}:{sid}:{index}"
+
+        start = pos // PAGE * PAGE
+        if action in MIME23:
+            chunk = ids[pos : pos + PER_FILE]
+            rows = self.fetch23(chunk)
+            if len(rows) != len(chunk):
+                return self.say(
+                    c,
+                    "Часть объявлений уже удалена из ленты. Обнови подборку.",
+                    [[btn("Обновить", cb("refresh", 0))], HOME],
+                )
+            stamp = time.strftime("%d.%m.%Y %H:%M", time.gmtime(created + zone * 60))
+            heading = f"{label}   ·   {stamp}   {utc_label(zone)}"
+            end = pos + len(rows)
+            filename = f"Radar_{time.strftime('%Y%m%d_%H%M',time.gmtime(created+zone*60))}_{pos+1}-{end}.{action}"
+            data = (excel23 if action == "xlsx" else word23)(
+                rows, zone, seen, heading, pos
+            )
+            args = dict(
+                chat_id=c,
+                document=(filename, data),
+                caption=f"{label} · {pos+1}–{end} из {total}\nНажми на название, чтобы открыть объявление.",
+            )
+            if end < total:
+                args["reply_markup"] = {
+                    "inline_keyboard": [
+                        [
+                            btn(
+                                f"Скачать следующие {min(total-end,PER_FILE)}",
+                                cb(action, end),
+                            )
+                        ]
+                    ]
+                }
+            try:
+                self.api("sendDocument", **args)
+            except TelegramError as e:
+                if e.code in (401, 403, 409):
+                    raise
+                self.api(
+                    "sendMessage",
+                    chat_id=c,
+                    text="Не удалось отправить файл. Попробуй ещё раз чуть позже.",
+                )
+            return
+        if action == "view":
+            rows = self.fetch23([ids[pos]])
+            backbtn = [btn("‹ К списку", cb("pg", start))]
+            if not rows:
+                return self.say(c, "Объявление удалено из ленты.", [backbtn, HOME])
+            nav = []
+            if pos:
+                nav.append(btn("‹ Назад", cb("view", pos - 1)))
+            if pos + 1 < total:
+                nav.append(btn("Далее ›", cb("view", pos + 1)))
+            return self.card(
+                c,
+                rows[0],
+                ([nav] if nav else []) + [backbtn],
+                f"<b>{esc(label)}</b>   ·   {pos+1} из {total}\n\n",
+                cb("view", pos),
+            )
+        stop = min(start + PAGE, total)
+        rows = {r[5]: r for r in self.fetch23(ids[start:stop])}
+        parts = [f"<b>{esc(label)}</b>   ·   {start+1}–{stop} из {total}"]
+        detail = []
+        for index in range(start, stop):
+            r = rows.get(ids[index])
+            if not r:
+                parts.append(f"{index+1}. Срок хранения истёк")
+                continue
+            url, site, stamp, title, body, j = r
+            when, kind, _, _, cash = meta23(r, zone)
+            if re.search(r"₽|руб\b|(?:usd|uah|eur|rub)\b", title, re.I):
+                cash = ""
+            flags = ("✓ " if j in seen else "") + (
+                "🔥 " if mode not in ("fresh", "recentmine") and fresh(r, now()) else ""
+            )
+            info = "  ·  ".join(
+                x for x in [site, when[0:5] + " " + when[-5:], cash] if x
+            )
+            parts.append(
+                f'<b>{index+1}.</b> {flags}<a href="{esc(url)}"><b>{esc(brief(title,85))}</b></a>\n<i>{esc(info)}</i>\n{esc(snippet23(r,130))}'
+            )
+            detail.append(btn(str(index + 1), cb("view", index)))
+        parts.append("<i>Название — на сайт. Номер — карточка в боте.</i>")
+        keys = [detail] if detail else []
+        nav = []
+        if start:
+            nav.append(btn("‹ Назад", cb("pg", start - PAGE)))
+        if stop < total:
+            nav.append(btn("Ещё вакансии ›", cb("pg", stop)))
+        if nav:
+            keys.append(nav)
+        keys.append([btn("📊 Excel", cb("xlsx", 0)), btn("📄 Word", cb("docx", 0))])
+        if mode == "fresh":
+            keys.append([btn("Только мои за 24 ч", "recentmine:0")])
+        if mode == "recentmine":
+            keys.append([btn("Все за 24 ч", "fresh:0")])
+        if mode == "mine":
+            keys.append([btn("Только за 24 ч", "recentmine:0")])
+        if (
+            q
+            and self.sql("SELECT query FROM users WHERE chat=?", (c,)).fetchone()[0]
+            == q
+        ):
+            keys += self.follow23(q)
+        keys.append([btn("↻ Обновить", cb("refresh", 0)), btn("‹ В меню", "home")])
+        # Длинный список один раз открывается отдельным текстом без баннера.
+        if self.photo:
+            self.edit = None
+        return self.say(c, "\n\n".join(parts), keys)
+
+    def classic(self, c, mode, n):
         q = self.sql("SELECT query FROM users WHERE chat=?", (c,)).fetchone()[0]
         if mode == "fav":
             rows = self.sql(
@@ -1053,6 +1501,11 @@ class Radar:
         self.sql("UPDATE users SET mode='' WHERE chat=?", (c,))
         op, _, value = a.partition(":")
         val, _, back = value.partition("|")
+        if op in ("pg", "view", "xlsx", "docx", "refresh"):
+            if not re.fullmatch(r"\d{1,16}:\d{1,9}", value):
+                return self.say(c, "Повтори поиск.", MENU)
+            sid, pos = map(int, value.split(":"))
+            return self.pages23(c, op, sid, pos)
         if op == "find":
             val, _, tag = val.partition(":")
             if tag and tag != str(zlib.crc32(q.encode())):
@@ -1084,7 +1537,7 @@ class Radar:
             if c != owner():
                 return self.say(c, "Проверка доступна владельцу.")
             lines = [
-                f"<b>Радар 2.2 · облако</b>",
+                f"<b>Радар 2.3 · облако</b>",
                 "Работает с "
                 + time.strftime("%d.%m %H:%M", time.localtime(self.started)),
                 "Время сервера " + time.strftime("%d.%m %H:%M"),
@@ -1186,6 +1639,7 @@ class Radar:
                 "prefs",
                 "options22",
                 "seen22",
+                "lists23",
             ]:
                 self.sql("DELETE FROM " + t + " WHERE chat=?", (c,))
             return self.say(c, "Данные удалены. Для возврата отправь /start.")
@@ -1254,7 +1708,7 @@ class Radar:
                 + "\n\nНажми на площадку, чтобы включить или убрать её из поиска и уведомлений. Галочка означает, что источник выбран.",
                 [keys[j : j + 2] for j in range(0, len(keys), 2)] + [HOME],
             )
-        if op in ("fav", "all", "find", "mine", "fresh"):
+        if op in ("fav", "all", "find", "mine", "fresh", "recentmine"):
             return self.results(c, op, i)
         if op in ("save", "un"):
             if op == "save":
@@ -1263,6 +1717,9 @@ class Radar:
                 )
             else:
                 self.sql("DELETE FROM fav WHERE chat=? AND job=?", (c, i))
+            if re.fullmatch(r"view:\d{1,16}:\d{1,9}", back):
+                _, sid, pos = back.split(":")
+                return self.pages23(c, "view", int(sid), int(pos))
             if re.fullmatch(r"(fav|all|find|mine|fresh):\d{1,8}", back):
                 part, num = back.split(":")
                 return self.results(c, part, int(num))
