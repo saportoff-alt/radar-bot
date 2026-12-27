@@ -653,12 +653,16 @@ MENU = [
     [btn("Мои совпадения", "mine:0"), btn("⭐ Избранное", "fav:0")],
     [btn("Фильтры", "filters"), btn("Площадки", "status")],
     [btn("🔔 Подписки", "subs"), btn("Кабинет", "account")],
-    [btn("🌙 Тихие часы", "quiet")],
+    [btn("🌙 Тихие часы", "quiet"), btn("📬 Новости", "z:news")],
+    [btn("📨 Обратная связь", "z:support"), btn("📄 Условия", "z:rules")],
 ]
 HOME = [btn("‹ В меню", "home")]
 
 
-class Radar:
+from desk import Desk
+
+
+class Radar(Desk):
     def __init__(self, path, api):
         self.api = api
         self.started = now()
@@ -690,6 +694,7 @@ class Radar:
         CREATE TABLE IF NOT EXISTS schedule(source TEXT PRIMARY KEY,due INTEGER);
         CREATE INDEX IF NOT EXISTS recent ON jobs(stamp DESC,id DESC);
         """)
+        self.initdesk(path)
         with self.db:
             for i, (_, previous) in enumerate(LEGACY):
                 if previous != TOPICS[i][1]:
@@ -837,7 +842,7 @@ class Radar:
         queries = subs if only_matches else ([query] if query else [])
         for r in self.sql(
             "SELECT url,source,stamp,title,body,id FROM jobs WHERE stamp>=? ORDER BY stamp DESC,id DESC",
-            (ts - 604800,),
+            (ts - int(self.cfg("days", 7)) * 86400,),
         ):
             if (
                 r[1] in muted
@@ -863,13 +868,16 @@ class Radar:
         caption = (
             title + "\n\nВыбери профессию для уведомлений или напиши в чат, что ищешь."
         )
-        keys = MENU + ([[btn("🛠 Администратор", "admin")]] if c == owner() else [])
+        keys = MENU + ([[btn("🛠 Администратор", "admin")]] if self.lvl(c) else [])
+        if self.cfg("welcome"):
+            caption = title + "\n\n" + esc(self.cfg("welcome"))
+        caption += "\n\n<i>Проверяй заказчика. Не плати за отклик.</i>"
         if not self.photo and BANNER.exists():
             try:
                 result = self.api(
                     "sendPhoto",
                     chat_id=c,
-                    photo=self.file_id or BANNER,
+                    photo=self.cfg("banner") or self.file_id or BANNER,
                     caption=caption,
                     parse_mode="HTML",
                     reply_markup={"inline_keyboard": keys},
@@ -984,58 +992,9 @@ class Radar:
             c,
             "<b>Частота уведомлений</b>\n\n«Сразу» — отдельная карточка после проверки площадки. По расписанию — одна подборка за выбранный интервал, если появились совпадения. Отсчёт идёт от первого совпадения.\n\nВыбор интервала возобновит уведомления.",
             [options[j : j + 2] for j in range(0, len(options), 2)]
-            + [[btn("🌙 Тихие часы", "quiet")], HOME],
-        )
-
-    def panel(self, c, a):
-        if not c or c != owner():
-            return self.say(
-                c,
-                "Панель доступна только владельцу. Введи /id, чтобы узнать свой Telegram ID.",
-            )
-        if a in ("adminstop", "adminstart"):
-            self.sql("REPLACE INTO meta VALUES('hold',?)", (int(a == "adminstop"),))
-        hold = self.meta("hold")
-        n = self.sql("SELECT count(*) FROM users").fetchone()[0]
-        sub = self.sql(
-            "SELECT count(DISTINCT chat) FROM users JOIN subs USING(chat) WHERE enabled=1"
-        ).fetchone()[0]
-        sent, views, queries = self.sql(
-            "SELECT coalesce(sum(sent),0),coalesce(sum(opened),0),coalesce(sum(searches),0) FROM prefs"
-        ).fetchone()
-        queued = self.sql("SELECT count(*) FROM queue").fetchone()[0]
-        counts = dict(
-            self.sql(
-                "SELECT source,count(*) FROM jobs WHERE stamp>=? GROUP BY source",
-                (now() - 604800,),
-            )
-        )
-        state = dict(self.sql("SELECT source,status FROM state"))
-        lines = [
-            ("🟢 " if state.get(s) == "OK" else "⚪ ")
-            + s
-            + "  ·  "
-            + str(counts.get(s, 0))
-            for s in SOURCES
-        ]
-        body = (
-            f"<b>Управление Радаром</b>\n\nПользователей   {n}    ·    С подписками   {sub}\nКарточек просмотрено   {views}\nЗапросов   {queries}    ·    Оповещений   {sent}\nВ очереди   {queued}\n\n<b>Объявления за 7 дней</b>\n"
-            + "\n".join(lines)
-            + "\n\nРассылка   ·   "
-            + ("на паузе" if hold else "активна")
-        )
-        return self.say(
-            c,
-            body,
-            [
-                [btn("Обновить статистику", "admin")],
-                [
-                    (
-                        btn("Возобновить рассылку", "adminstart")
-                        if hold
-                        else btn("Пауза для всех", "adminstop")
-                    )
-                ],
+            + [
+                [btn("🌙 Тихие часы", "quiet"), btn("📬 Новости", "z:news")],
+                [btn("📨 Обратная связь", "z:support"), btn("📄 Условия", "z:rules")],
                 HOME,
             ],
         )
@@ -1044,11 +1003,16 @@ class Radar:
         return {r[0] for r in self.sql("SELECT name FROM muted WHERE chat=?", (c,))}
 
     def ingest(self, source, rows, status):
-        with self.db:
+        from contextlib import nullcontext
+
+        with nullcontext() if self.db.in_transaction else self.db:
             old = self.sql(
                 "SELECT lastgood FROM state WHERE source=?", (source,)
             ).fetchone()
-            prev = old[0] if old else 0
+            prev = (old[0] if old else 0) or (1 if source == "Редакция" else 0)
+            self.sql("replace into received values(?,?,?)", (source, now(), len(rows)))
+            if status != "OK":
+                self.fault(source + " · " + status)
             self.sql(
                 "REPLACE INTO state VALUES(?,?,?)",
                 (source, now() if rows else prev, status),
@@ -1060,7 +1024,9 @@ class Radar:
             prefs = {c: self.pref(c) for c, _ in subs}
             excluded = {c: self.options22(c)[3] for c in prefs}
             for row in rows:
-                if row[2] < now() - 7 * 86400:
+                if row[2] < now() - int(self.cfg("days", 7)) * 86400 or self.denyrow(
+                    row
+                ):
                     continue
                 cur = self.sql(
                     "INSERT OR IGNORE INTO jobs(url,source,stamp,title,body) VALUES(?,?,?,?,?)",
@@ -1103,7 +1069,7 @@ class Radar:
             )
             self.sql(
                 "DELETE FROM jobs WHERE stamp<? AND id NOT IN (SELECT job FROM fav)",
-                (now() - 7 * 86400,),
+                (now() - int(self.cfg("days", 7)) * 86400,),
             )
 
             self.sql("DELETE FROM lists23 WHERE created<?", (now() - 86400,))
@@ -1148,7 +1114,11 @@ class Radar:
         action = ("un:" if saved else "save:") + str(j) + ("|" + back if back else "")
         keys = [
             [
-                {"text": "Открыть ↗", "url": url},
+                (
+                    btn("Получить ссылку ↗", "go:" + str(j))
+                    if self.cfg("tracking") == "1"
+                    else {"text": "Открыть ↗", "url": url}
+                ),
                 btn("★ Убрать" if saved else "☆ Сохранить", action),
             ]
         ]
@@ -1283,6 +1253,7 @@ class Radar:
         def cb(key, index):
             return f"{key}:{sid}:{index}"
 
+        PAGE = int(self.cfg("size", 5))
         start = pos // PAGE * PAGE
         if action in MIME23:
             chunk = ids[pos : pos + PER_FILE]
@@ -1490,6 +1461,10 @@ class Radar:
         self.edit = m.get("message_id") if cb else None
         self.photo = bool(cb and m.get("photo"))
         try:
+            if self.before(
+                c, a, text, m, cb.get("from", {}) if cb else m.get("from", {})
+            ):
+                return
             return self.route(c, a, text)
         finally:
             self.edit = None
@@ -1537,7 +1512,7 @@ class Radar:
             if c != owner():
                 return self.say(c, "Проверка доступна владельцу.")
             lines = [
-                f"<b>Радар 2.3 · облако</b>",
+                f"<b>Радар 3.0 · облако</b>",
                 "Работает с "
                 + time.strftime("%d.%m %H:%M", time.localtime(self.started)),
                 "Время сервера " + time.strftime("%d.%m %H:%M"),
@@ -1559,7 +1534,7 @@ class Radar:
         if a == "id":
             return self.say(c, f"Твой Telegram ID\n<code>{c}</code>")
         if a.startswith("admin"):
-            return self.panel(c, a)
+            return self.dispatch(c, "main", None, {}, None)
         if a == "account":
             return self.account(c)
         if a == "rates":
@@ -1787,7 +1762,7 @@ class Radar:
         return self.home(c)
 
     def deliver(self):
-        if self.meta("hold"):
+        if self.meta("hold") or self.meta("maintenance"):
             return
         pending = self.sql(
             "SELECT q.chat,q.job FROM queue q LEFT JOIN options22 o USING(chat) WHERE due<=? AND coalesce(o.wake,0)<=? ORDER BY due,job LIMIT 1",
@@ -1797,6 +1772,21 @@ class Radar:
             return
         c, j = pending
         with self.db:
+            day = time.strftime("%Y%m%d")
+            cap = int(self.cfg("limit", 0))
+            if (
+                self.blocked(c)
+                or (not self.accepted(c) and c != owner())
+                or (
+                    cap
+                    and self.scalar(
+                        "select sent from people where chat=? and day=?", c, day
+                    )
+                    >= cap
+                )
+            ):
+                self.sql("delete from queue where chat=?", (c,))
+                return
             start, end, zone, excluded = self.options22(c)
             wake = quiet_until(now(), start, end, zone)
             if wake:
@@ -1855,10 +1845,14 @@ class Radar:
                         )
                     else:
                         self.card(c, valid[0], heading="🔔 <b>Новое совпадение</b>\n\n")
+                    self.sql(
+                        "update people set sent=case when day=? then sent+1 else 1 end,day=? where chat=?",
+                        (day, day, c),
+                    )
                     self.sql("UPDATE prefs SET sent=sent+1 WHERE chat=?", (c,))
                 except TelegramError as e:
                     if e.code == 403:
-                        self.sql("UPDATE users SET enabled=0 WHERE chat=?", (c,))
+                        self.unreachable(c)
                         self.sql("DELETE FROM queue WHERE chat=?", (c,))
                     elif e.code != 400:
                         self.sql(
@@ -1885,9 +1879,20 @@ class Radar:
         tasks = {}
         while True:
             self.maintenance()
+            self.upkeep()
+            sending = self.pump()
             for name in SOURCES:
-                if name not in tasks and next_check.get(name, 0) <= now():
-                    due = now() + INTERVAL.get(name, 300)
+                if self.off(name):
+                    continue
+                if name not in tasks and (
+                    name in self.force
+                    or self.scalar("select due from schedule where source=?", name)
+                    <= now()
+                ):
+                    self.force.discard(name)
+                    due = now() + max(
+                        INTERVAL.get(name, 300), int(self.cfg("interval", 0)) * 60
+                    )
                     next_check[name] = due
                     with self.db:
                         self.sql("REPLACE INTO schedule VALUES(?,?)", (name, due))
@@ -1895,7 +1900,8 @@ class Radar:
             for s, f in list(tasks.items()):
                 if f.done():
                     rows, status = f.result()
-                    self.ingest(s, rows, status)
+                    if not self.off(s):
+                        self.ingest(s, rows, status)
                     print(s, status, len(rows))
                     del tasks[s]
             try:
@@ -1910,21 +1916,34 @@ class Radar:
                 batch = self.api(
                     "getUpdates",
                     offset=offset,
-                    timeout=2 if busy else 12,
+                    timeout=0 if sending else 2 if busy else 12,
                     limit=20,
                     allowed_updates=["message", "callback_query"],
                 )
                 for u in batch:
                     with self.db:
                         try:
+                            self.sql("SAVEPOINT incoming")
                             self.handle(u)
+                            self.sql("RELEASE incoming")
                         except TelegramError as e:
+                            self.sql("RELEASE incoming")
                             if e.code not in (400, 403):
                                 raise
+                        except Exception as ex:
+                            if self.db.in_transaction:
+                                try:
+                                    self.sql("ROLLBACK TO incoming")
+                                    self.sql("RELEASE incoming")
+                                except sqlite3.Error:
+                                    self.db.rollback()
+                            self.fault("Обработка сообщения · " + type(ex).__name__)
                         offset = u["update_id"] + 1
                         self.sql("REPLACE INTO meta VALUES('offset',?)", (offset,))
             except TelegramError as e:
                 if e.code in (401, 409, 404):
                     raise
+                with self.db:
+                    self.fault("Telegram · " + str(e.code))
                 print("Telegram временно недоступен. Повтор через", e.delay, "сек.")
                 time.sleep(e.delay)

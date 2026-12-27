@@ -81,6 +81,8 @@ def backups(bot, folder, bot_id):
             )
         except (OSError, sqlite3.Error, ValueError):
             bot.backup_label = "ошибка, проверь диск"
+            with bot.db:
+                bot.fault("Ошибка ежедневной копии")
             log("Не удалось сделать копию базы. Проверь место.")
 
     return maintain
@@ -110,7 +112,20 @@ def serve(api, bot_id, folder):
                 )
             time.sleep(15)
         path, owner.admin_id = pair
+        if owner.admin_id <= 0:
+            raise ValueError("В базе переноса отсутствует ID владельца")
+        try:
+            path.chmod(0o600)
+            folder.chmod(0o700)
+        except OSError:
+            log("Проверьте права доступа к data на хостинге")
         bot = core.Radar(path, api)
+        profile = folder / "operator.txt"
+        if not bot.cfg("who") and profile.is_file():
+            who = profile.read_text(encoding="utf-8-sig").strip()
+            if 6 <= len(who) <= 200:
+                with bot.db:
+                    bot.put("who", who)
         bot.maintenance = backups(bot, folder, bot_id)
         log(
             "База подключена. Подписок:",
@@ -156,6 +171,15 @@ def main():
         except (KeyboardInterrupt, SystemExit):
             return 0
         except Exception as e:
+            try:
+                if owner.admin_id:
+                    api(
+                        "sendMessage",
+                        chat_id=owner.admin_id,
+                        text="Радар · перезапуск после ошибки " + type(e).__name__,
+                    )
+            except core.TelegramError:
+                pass
             log("Ошибка процесса", type(e).__name__, "Повтор через минуту.")
             time.sleep(60)
 
