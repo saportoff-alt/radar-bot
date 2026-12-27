@@ -1,4 +1,4 @@
-"""Радар 3.0. Управление в личном чате. SQL выполняет один поток."""
+"""Радар 3.1. Управление в личном чате. SQL выполняет один поток."""
 
 import time, os, json, sqlite3, secrets, re, hashlib
 from pathlib import Path
@@ -178,7 +178,14 @@ def workbook(rows):
     )
 
 
-class Desk:
+import safety
+
+PUBLIC.update(safety.PUBLIC31)
+MOD.update(safety.MOD31)
+ADMIN.update(safety.ADMIN31)
+
+
+class Desk(safety.Safety):
     def initdesk(self, path):
         self.path = Path(path)
         self.flow = {}
@@ -207,6 +214,7 @@ class Desk:
         self.words = [w for w, in self.sql("select word from banned")]
         self.drafts = {}
         self.flowquery = {}
+        self.init31()
 
     def scalar(self, q, *args, default=0):
         r = self.sql(q, args).fetchone()
@@ -333,6 +341,7 @@ class Desk:
         return out
 
     def purge(self, c):
+        self.forget31(c)
         for (
             tab
         ) in "people identity30 targets tickets casts audit users queue fav subs muted prefs options22 seen22 lists23".split():
@@ -380,6 +389,7 @@ class Desk:
             return False
         cmd = (
             {
+                "/safety": "safetyinfo",
                 "/rules": "rules",
                 "/privacy": "privacy",
                 "/support": "support",
@@ -408,8 +418,22 @@ class Desk:
             cmd = old[1]
             val = text
         op = cmd.split(":")[0]
+        if op == "safetyinfo" and old and old[1].startswith("evidence:"):
+            self.flow[c] = old
+        if op not in ("submit", "safetyinfo"):
+            self.proofs31.pop(c, None)
         if (
-            op in ("rules", "privacy", "agree", "news", "opt", "support", "ask")
+            op
+            in (
+                "rules",
+                "privacy",
+                "agree",
+                "news",
+                "opt",
+                "support",
+                "ask",
+                "safetyinfo",
+            )
             or self.lvl(c) == 3
             and cmd
         ):
@@ -427,6 +451,9 @@ class Desk:
         elif not self.accepted(c) and self.lvl(c) != 3:
             cmd = "rules"
             val = None
+        if not cmd and not a and old and old[1].startswith("evidence:"):
+            self.say(c, "Время отправки истекло. Открой жалобу заново.")
+            return True
         if cmd:
             self.sql("update users set mode='' where chat=?", (c,))
             try:
@@ -439,7 +466,7 @@ class Desk:
             return True
         if a.startswith("go:"):
             j = int(a[3:]) if re.fullmatch("[0-9]{1,16}", a[3:]) else 0
-            r = self.sql("select source,url from jobs where id=?", (j,)).fetchone()
+            r = self.sql("select source,url from visible31 where id=?", (j,)).fetchone()
             if r:
                 if self.cfg("tracking") == "1":
                     self.countup("link", r[0])
@@ -497,6 +524,8 @@ class Desk:
             return show(txt, [one("Подтверждаю", key)])
 
         approved = cmd.startswith("yes:") and old and len(old) == 4
+        if op in safety.PUBLIC31 | safety.MOD31 | safety.ADMIN31:
+            return self.safety31(c, op, p, val, m, approved, show, prompt, confirm)
         if op in ("rules", "privacy", "agree"):
             who = self.cfg("who")
             if op == "agree" and who and p == self.version():
@@ -514,6 +543,7 @@ class Desk:
                     if op != "privacy"
                     else one("Пользовательское соглашение", "rules")
                 ),
+                one("🛡 Жалобы и данные", "safetyinfo"),
                 one("Связаться", "support"),
             ]
             if who and op != "privacy" and not self.accepted(c):
@@ -610,7 +640,19 @@ class Desk:
                     B("📊 Статистика", "stats"),
                     B("📨 Обращения · " + str(get(12)), "box"),
                 ],
-                [B("💼 Вакансии", "jobs"), B("🛡 Модерация", "jobs:mod")],
+                [B("💼 Вакансии", "jobs"), B("Модерация", "jobs:mod")],
+                [
+                    B(
+                        "🚩 Жалобы · "
+                        + str(
+                            self.scalar(
+                                "select count(*) from cases31 where state in ('new','review','hidden')"
+                            )
+                        ),
+                        "inbox:open:0",
+                    ),
+                    B("🛡 Безопасность", "safety"),
+                ],
             ]
             if role >= 2:
                 rows += [[B("👥 Пользователи", "users"), B("📢 Новости", "casts")]]
@@ -1300,7 +1342,7 @@ class Desk:
                 / 1048576
             )
             return show(
-                f"🖥 Радар 3.0 · {when(ts())}\nРабота {k.timedelta(seconds=ts()-self.started)}\nОЗУ процесса {ram} · CPU {cpu:.1f}% одного ядра\nБаза {mb:.2f} МБ · копия {self.backup_label}",
+                f"🖥 Радар 3.1 · {when(ts())}\nРабота {k.timedelta(seconds=ts()-self.started)}\nОЗУ процесса {ram} · CPU {cpu:.1f}% одного ядра\nБаза {mb:.2f} МБ · копия {self.backup_label}",
                 [one("Ошибки", "faults"), one("Обновить", "system")],
             )
         if op in ("backup", "copy", "restore"):
@@ -1478,6 +1520,7 @@ class Desk:
             src.backup(tmp)
             if validate(tmp, bot) != owner():
                 raise ValueError()
+            tmp.executescript(safety.SCHEMA)
             # Preserve current controls. Reject pre-3.0 snapshots and partial migrations.
             names = {
                 x
@@ -1510,6 +1553,7 @@ class Desk:
                 ):
                     tmp.executemany("delete from " + table + " where chat=?", stale)
                 for t in (
+                    *safety.TABLES,
                     "identity30",
                     "people",
                     "config",
@@ -1560,6 +1604,7 @@ class Desk:
                         tmp.execute("delete from jobs where id=?", (j,))
                 tmp.execute("delete from fav where job not in (select id from jobs)")
             tmp.backup(self.db)
+        self.proofs31.clear()
         self.flow.clear()
         self.drafts.clear()
         self.flowquery.clear()
@@ -1597,6 +1642,7 @@ class Desk:
                     self.flowquery.pop(u, None)
             self.lastclean = ts()
             with self.db:
+                self.clean31()
                 for t in ["tickets", "faults", "audit"]:
                     self.sql("delete from " + t + " where at<?", (ts() - 30 * DAY,))
                 self.sql("delete from lists23 where created<?", (ts() - DAY,))

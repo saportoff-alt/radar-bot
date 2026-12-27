@@ -841,7 +841,7 @@ class Radar(Desk):
         ts = now()
         queries = subs if only_matches else ([query] if query else [])
         for r in self.sql(
-            "SELECT url,source,stamp,title,body,id FROM jobs WHERE stamp>=? ORDER BY stamp DESC,id DESC",
+            "SELECT url,source,stamp,title,body,id FROM visible31 WHERE stamp>=? ORDER BY stamp DESC,id DESC",
             (ts - int(self.cfg("days", 7)) * 86400,),
         ):
             if (
@@ -1032,7 +1032,15 @@ class Radar(Desk):
                     "INSERT OR IGNORE INTO jobs(url,source,stamp,title,body) VALUES(?,?,?,?,?)",
                     row,
                 )
-                if not cur.rowcount or not prev or row[2] < now() - 86400:
+                if (
+                    not cur.rowcount
+                    or not prev
+                    or row[2] < now() - 86400
+                    or self.scalar(
+                        "select 1 from cases31 where url=? and state in ('hidden','blocked')",
+                        row[0],
+                    )
+                ):
                     continue
                 if source == RUSSIA and not any(
                     row[4].startswith(
@@ -1156,6 +1164,7 @@ class Radar(Desk):
             )
             text += "\n\n" + esc(excerpt)
         verb = "Обновлено" if source == RUSSIA else "Опубликовано"
+        keys.append(self.card31(c, url))
         self.say(c, text + f"\n\n<i>{verb} {date}</i>", keys + (extra or []) + [HOME])
         if interactive:
             self.sql("INSERT OR IGNORE INTO seen22 VALUES(?,?,?)", (c, j, now()))
@@ -1223,7 +1232,7 @@ class Radar(Desk):
             chunk = ids[start : start + 400]
             refs = ",".join("?" for _ in chunk)
             for r in self.sql(
-                f"SELECT url,source,stamp,title,body,id FROM jobs WHERE id IN ({refs})",
+                f"SELECT url,source,stamp,title,body,id FROM visible31 WHERE id IN ({refs})",
                 chunk,
             ):
                 byid[r[5]] = r
@@ -1322,7 +1331,7 @@ class Radar(Desk):
         for index in range(start, stop):
             r = rows.get(ids[index])
             if not r:
-                parts.append(f"{index+1}. Срок хранения истёк")
+                parts.append(f"{index+1}. Объявление недоступно")
                 continue
             url, site, stamp, title, body, j = r
             when, kind, _, _, cash = meta23(r, zone)
@@ -1370,7 +1379,7 @@ class Radar(Desk):
         q = self.sql("SELECT query FROM users WHERE chat=?", (c,)).fetchone()[0]
         if mode == "fav":
             rows = self.sql(
-                "SELECT url,source,stamp,title,body,id FROM jobs JOIN fav ON job=id WHERE chat=? ORDER BY stamp DESC,id DESC",
+                "SELECT url,source,stamp,title,body,id FROM visible31 JOIN fav ON job=id WHERE chat=? ORDER BY stamp DESC,id DESC",
                 (c,),
             ).fetchall()
         else:
@@ -1512,7 +1521,7 @@ class Radar(Desk):
             if c != owner():
                 return self.say(c, "Проверка доступна владельцу.")
             lines = [
-                f"<b>Радар 3.0 · облако</b>",
+                f"<b>Радар 3.1 · облако</b>",
                 "Работает с "
                 + time.strftime("%d.%m %H:%M", time.localtime(self.started)),
                 "Время сервера " + time.strftime("%d.%m %H:%M"),
@@ -1688,7 +1697,8 @@ class Radar(Desk):
         if op in ("save", "un"):
             if op == "save":
                 self.sql(
-                    "INSERT OR IGNORE INTO fav SELECT ?,id FROM jobs WHERE id=?", (c, i)
+                    "INSERT OR IGNORE INTO fav SELECT ?,id FROM visible31 WHERE id=?",
+                    (c, i),
                 )
             else:
                 self.sql("DELETE FROM fav WHERE chat=? AND job=?", (c, i))
@@ -1699,7 +1709,7 @@ class Radar(Desk):
                 part, num = back.split(":")
                 return self.results(c, part, int(num))
             row = self.sql(
-                "SELECT url,source,stamp,title,body,id FROM jobs WHERE id=?", (i,)
+                "SELECT url,source,stamp,title,body,id FROM visible31 WHERE id=?", (i,)
             ).fetchone()
             if row:
                 return self.card(
@@ -1805,7 +1815,7 @@ class Radar(Desk):
                     (c,),
                 )
             ]
-            sql = "SELECT url,source,stamp,title,body,id FROM jobs JOIN queue ON job=id WHERE chat=? AND due<=?"
+            sql = "SELECT url,source,stamp,title,body,id FROM visible31 JOIN queue ON job=id WHERE chat=? AND due<=?"
             rows = self.sql(
                 sql + (" ORDER BY stamp DESC" if digest else " AND id=?"),
                 (c, now()) if digest else (c, now(), j),
@@ -1863,7 +1873,7 @@ class Radar(Desk):
             if delayed:
                 self.sql("UPDATE options22 SET wake=0 WHERE chat=?", (c,))
             self.sql(
-                "DELETE FROM queue WHERE chat=? AND job NOT IN (SELECT id FROM jobs)",
+                "DELETE FROM queue WHERE chat=? AND job NOT IN (SELECT id FROM visible31)",
                 (c,),
             )
             self.db.executemany(
@@ -1880,7 +1890,7 @@ class Radar(Desk):
         while True:
             self.maintenance()
             self.upkeep()
-            sending = self.pump()
+            sending = self.notify31() or self.pump()
             for name in SOURCES:
                 if self.off(name):
                     continue
