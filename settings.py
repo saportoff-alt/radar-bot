@@ -88,21 +88,5 @@ CURRENCIES = ("RUB", "USD", "EUR", "UAH")
 
 @lru_cache(maxsize=5000)
 def amount(s, title, body):
-    if s == "Freelancer.com":
-        x = re.search(
-            r"Budget:\s*[^\d]{0,8}([\d,.]+)(?:\s*[-–]\s*[^\d]{0,6}[\d,.]+)?\s*([A-Z]{3})\b",
-            body,
-        )
-        if x:
-            try:
-                n = int(float(x[1].replace(",", "")))
-                if n > 0:
-                    return n, x[2]
-            except (ValueError, OverflowError):
-                pass
-    if s == "Freelancehunt":
-        x = re.search(r"[-–]\s*(\d{1,9})\s*(USD|EUR|UAH|RUB)\b", title, re.I)
-        if x:
-            return int(x[1]), x[2].upper()
     n = facts(s, title, body)[1]
     return (n, "RUB") if n else (None, None)

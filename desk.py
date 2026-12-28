@@ -1,4 +1,4 @@
-"""Радар 3.4. Управление в личном чате. SQL выполняет один поток."""
+"""Радар 3.5. Управление в личном чате. SQL выполняет один поток."""
 
 import time, os, json, sqlite3, secrets, re, hashlib
 from pathlib import Path
@@ -36,7 +36,8 @@ def link(s):
     try:
         p = urlsplit(s)
         return (
-            len(s) <= 800
+            not policy.banned(s)
+            and len(s) <= 800
             and p.scheme == "https"
             and p.hostname
             and "." in p.hostname
@@ -125,6 +126,9 @@ ROOT = {
     "toggle",
     "sites",
     "site",
+    "site35",
+    "links35",
+    "permit35",
     "force",
     "system",
     "log",
@@ -187,6 +191,7 @@ ADMIN.update(safety.ADMIN31)
 
 import donations
 import geo
+import policy35 as policy
 
 PUBLIC.update(donations.PUBLIC)
 ROOT.update(donations.OWNER)
@@ -953,7 +958,11 @@ class Desk(safety.Safety, donations.Donations):
                     val,
                 )
             row = (url, "Редакция", ts(), title, body)
-            if self.denyrow(row) or self.scalar("select 1 from jobs where url=?", url):
+            if (
+                policy.excluded(row)
+                or self.denyrow(row)
+                or self.scalar("select 1 from jobs where url=?", url)
+            ):
                 return show("Ссылка уже есть или объявление заблокировано.")
             self.ingest("Редакция", [row], "OK")
             self.audit(c, "Добавление вакансии")
@@ -1098,6 +1107,8 @@ class Desk(safety.Safety, donations.Donations):
                     )
                 photo = m.get("photo")
                 body = m.get("caption", "") if photo else val
+                if policy.banned(body):
+                    return show("Ссылка на исключённую площадку.")
                 if not body.strip() or len(body) > 800:
                     return show("Нужен текст до 800 знаков.")
                 self.drafts[c] = [
@@ -1296,10 +1307,54 @@ class Desk(safety.Safety, donations.Donations):
                     ),
                 ],
             )
-        if op in ("sites", "site", "force"):
-            if op == "site":
-                s = list(k.SOURCES)[int(p)]
-                self.put("off" + s, int(not self.off(s)))
+        if op in ("links35", "permit35"):
+            if op == "permit35" and p in policy.LINKS:
+                name, url = policy.LINKS[p]
+                active = policy.link_on(self, p)
+                if not active and not approved:
+                    return confirm(
+                        cmd,
+                        f"Открыть пользователям {name}?\n{url}\n\nПодтверди, что проверены домен и адрес в РКН, оператор по перечню Минюста, доступность и условия ссылки.",
+                        url,
+                    )
+                if not approved or (val == url and not active):
+                    self.put("link35_" + p, "" if active else url)
+                    self.audit(c, "Ссылка " + name)
+            rows = [
+                one(
+                    ("✅ " if policy.link_on(self, id) else "⚪ ") + name,
+                    "permit35:" + id,
+                )
+                for id, (name, url) in policy.LINKS.items()
+            ]
+            rows += [
+                [
+                    {"text": "РКН ↗", "url": policy.RKN},
+                    {"text": "Минюст ↗", "url": policy.REGISTRY},
+                ],
+                one("‹ Площадки", "sites"),
+            ]
+            return show(
+                "<b>Внешний поиск</b>\nКнопки ведут на сайты без передачи запроса или профиля. Белые выключены. Проверка реестров вручную. Нажми для включения или отключения.",
+                rows,
+            )
+        if op in ("sites", "site", "site35", "force"):
+            if op == "site35" and p in policy.CODES:
+                s = policy.CODES[p]
+                enable = self.off(s)
+                if s == "FL.ru" and enable:
+                    if not approved:
+                        return confirm(
+                            cmd,
+                            "Включить RSS FL.ru и показ ранее загруженных заказов? Подтверди право на повторную публикацию и проверку ограничений.",
+                        )
+                    self.put("permit35_fl", 1)
+                self.put("off" + s, int(not enable))
+                if not enable:
+                    self.sql(
+                        "delete from queue where job in(select id from jobs where source=?)",
+                        (s,),
+                    )
                 self.audit(c, "Источник " + s)
             if op == "force":
                 if self.meta("forced") > ts() - 300:
@@ -1309,7 +1364,7 @@ class Desk(safety.Safety, donations.Donations):
                 self.audit(c, "Запрос обновления")
             rows = []
             lines = []
-            for j, s in enumerate(k.SOURCES):
+            for code, s in policy.CODES.items():
                 t, status = self.sql(
                     "select lastgood,status from state where source=?", (s,)
                 ).fetchone() or (0, "—")
@@ -1318,15 +1373,19 @@ class Desk(safety.Safety, donations.Donations):
                     one(
                         ("⚪ " if self.off(s) else "🟢 " if status == "OK" else "🟠 ")
                         + s,
-                        "site:" + str(j),
+                        "site35:" + code,
                     )
                 )
                 lines.append(f"{e(s)} · {n} · {when(t)} · {e(status)}")
             return show(
                 "Последний пакет · успешное получение · статус\n"
                 + "\n".join(lines)
-                + "\nКнопка меняет сбор. Уже загруженные записи останутся.",
-                rows + [one("Обновить источники", "force")],
+                + "\nОтключение скрывает выдачу и останавливает сбор. Jobicy по расписанию. Через «Работу России» по очереди проверяем РЖД, Почту России и Сбер.",
+                rows
+                + [
+                    one("🔗 Внешний поиск", "links35"),
+                    one("Обновить источники", "force"),
+                ],
             )
         if op in ("log", "faults"):
             q = (
@@ -1363,7 +1422,7 @@ class Desk(safety.Safety, donations.Donations):
                 / 1048576
             )
             return show(
-                f"🖥 Радар 3.4 · {when(ts())}\nРабота {k.timedelta(seconds=ts()-self.started)}\nОЗУ процесса {ram} · CPU {cpu:.1f}% одного ядра\nБаза {mb:.2f} МБ · копия {self.backup_label}",
+                f"🖥 Радар 3.5 · {when(ts())}\nРабота {k.timedelta(seconds=ts()-self.started)}\nОЗУ процесса {ram} · CPU {cpu:.1f}% одного ядра\nБаза {mb:.2f} МБ · копия {self.backup_label}",
                 [one("Ошибки", "faults"), one("Обновить", "system")],
             )
         if op in ("backup", "copy", "restore"):
@@ -1403,7 +1462,11 @@ class Desk(safety.Safety, donations.Donations):
             )
 
     def off(self, s):
-        return self.cfg("off" + s) == "1"
+        return (
+            s not in k.SOURCES
+            or (s == "FL.ru" and self.cfg("permit35_fl") != "1")
+            or self.cfg("off" + s) == "1"
+        )
 
     def unreachable(self, c):
         self.sql("update people set blocked=?,news=0 where chat=?", (ts(), c))
@@ -1629,6 +1692,7 @@ class Desk(safety.Safety, donations.Donations):
                     if any(w in (t + " " + b).casefold() for w in self.words):
                         tmp.execute("delete from jobs where id=?", (j,))
                 tmp.execute("delete from fav where job not in (select id from jobs)")
+                policy.migrate(tmp)
             tmp.backup(self.db)
         self.proofs31.clear()
         self.flow.clear()

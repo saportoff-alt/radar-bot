@@ -15,9 +15,9 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen, HTTPRedirectHandler
 
+import policy35 as policy
+
 SOURCES = {
-    "Freelancehunt": "https://freelancehunt.com/projects.rss",
-    "Хабр Карьера": "https://career.habr.com/vacancies/rss",
     "FL.ru": "https://www.fl.ru/rss/all.xml",
 }
 LEGACY = [
@@ -48,6 +48,7 @@ from catalog import (
 from html import escape as esc
 
 SOURCES.update(EXTRA)
+SOURCES = {s: SOURCES[s] for s in policy.CODES.values()}
 
 
 from settings import accept, order, LANGS, KINDS, RATES, facts, rub
@@ -339,7 +340,9 @@ def parse(source, raw):
         raise ValueError("Размер")
     if source == RUSSIA:
         return russian_feed(raw, clean)
-    if source in ("Jobicy", "Arbeitnow"):
+    if source not in SOURCES:
+        raise ValueError("Источник отключён")
+    if source == "Jobicy":
         return json_feed(source, raw, clean)
     if len(raw) > 3_000_000 or b"<!DOCTYPE" in raw.upper() or b"\0" in raw:
         raise ValueError("XML")
@@ -381,15 +384,36 @@ def parse(source, raw):
 
 def fetch_part(source, url, timeout):
     try:
-        with urlopen(url, timeout=timeout) as r:
+        from urllib.request import build_opener
+
+        if (
+            source not in SOURCES
+            or urlsplit(url).netloc != urlsplit(SOURCES[source]).netloc
+            or urlsplit(url).scheme != "https"
+        ):
+            return [], "Недопустимый источник"
+        with build_opener(SafeRedirect).open(url, timeout=timeout) as r:
             return parse(source, r.read(8_000_001)), "OK"
     except HTTPError as exc:
+        if exc.code == 429 and source == "Jobicy":
+            from email.utils import parsedate_to_datetime
+
+            delay = exc.headers.get("Retry-After", "")
+            try:
+                retry = (
+                    now() + int(delay)
+                    if delay.isdigit()
+                    else int(parsedate_to_datetime(delay).timestamp())
+                )
+                return [], "HTTP 429 до " + str(retry)
+            except (TypeError, ValueError, OverflowError):
+                pass
         return [], "HTTP " + str(exc.code)
     except Exception as exc:
         return [], type(exc).__name__
 
 
-def fetch(source):
+def fetch(source, company=None):
     if source != RUSSIA:
         return fetch_part(source, SOURCES[source], 15)
     from urllib.parse import urlencode
@@ -405,6 +429,17 @@ def fetch(source):
         for row in extra:
             if match(row, title):
                 combined.setdefault(row[0], row)
+    if company in policy.COMPANIES and status == "OK":
+        url = (
+            SOURCES[source].split("?")[0]
+            + "/company/inn/"
+            + policy.COMPANIES[company]
+            + "?offset=0&limit=50"
+        )
+        extra, error = fetch_part(source, url, 15)
+        print(RUSSIA, company, error, len(extra))
+        for row in extra:
+            combined.setdefault(row[0], row)
     return list(combined.values()), status
 
 
@@ -762,6 +797,7 @@ class Radar(Desk):
         """)
         self.initdesk(path)
         with self.db:
+            policy.migrate(self.db)
             for i, (_, previous) in enumerate(LEGACY):
                 if previous != TOPICS[i][1]:
                     self.sql(
@@ -1081,6 +1117,9 @@ class Radar(Desk):
     def ingest(self, source, rows, status):
         from contextlib import nullcontext
 
+        if source != "Редакция" and (source not in SOURCES or self.off(source)):
+            return
+        rows = [r for r in rows if r[1] == source and not policy.excluded(r)]
         with nullcontext() if self.db.in_transaction else self.db:
             old = self.sql(
                 "SELECT lastgood FROM state WHERE source=?", (source,)
@@ -1618,7 +1657,7 @@ class Radar(Desk):
             if c != owner():
                 return self.say(c, "Проверка доступна владельцу.")
             lines = [
-                f"<b>Радар 3.4 · облако</b>",
+                f"<b>Радар 3.5 · облако</b>",
                 "Работает с "
                 + time.strftime("%d.%m %H:%M", time.localtime(self.started)),
                 "Время сервера " + time.strftime("%d.%m %H:%M"),
@@ -1757,12 +1796,17 @@ class Radar(Desk):
                 )
                 + "\n\nНапиши одну или несколько фраз через запятую. Достаточно совпадения с одной.\n\n<code>видеомонтаж, reels, video editor</code>",
             )
-        if op == "mute" and i < len(SOURCES):
-            name = list(SOURCES)[i]
+        if op == "mute":
+            a = "status"
+        if op == "mute35" and value in policy.CODES:
+            name = policy.CODES[value]
             muted = self.muted(c)
             if name in muted:
                 self.sql("DELETE FROM muted WHERE chat=? AND name=?", (c, name))
-            elif len(muted) < len(SOURCES) - 1:
+            elif any(
+                other != name and not self.off(other) and other not in muted
+                for other in SOURCES
+            ):
                 self.sql("INSERT INTO muted VALUES(?,?)", (c, name))
             else:
                 return self.say(
@@ -1774,21 +1818,34 @@ class Radar(Desk):
             lines = []
             keys = []
             muted = self.muted(c)
-            for index, name in enumerate(SOURCES):
+            for code, name in policy.CODES.items():
+                if self.off(name):
+                    continue
                 t, k = state.get(name, (0, "загрузка…"))
                 status = (
                     time.strftime("%d.%m %H:%M", time.localtime(t)) if k == "OK" else k
                 )
                 lines.append(("🟢 " if k == "OK" else "⚪ ") + name + " · " + status)
                 keys.append(
-                    btn(("○ " if name in muted else "✓ ") + name, "mute:" + str(index))
+                    btn(("○ " if name in muted else "✓ ") + name, "mute35:" + code)
                 )
+            external = [
+                [{"text": title + " ↗", "url": url}]
+                for id, (title, url) in policy.LINKS.items()
+                if policy.link_on(self, id)
+            ]
+            hint = (
+                "\n\n↗ Открыть сайт отдельно. Эти кнопки не создают подписок."
+                if external
+                else ""
+            )
             return self.say(
                 c,
                 "🌐 <b>Площадки</b>\n<i>Последняя проверка · время компьютера</i>\n\n"
                 + "\n".join(lines)
-                + "\n\nНажми на площадку, чтобы включить или убрать её из поиска и уведомлений. Галочка означает, что источник выбран.",
-                [keys[j : j + 2] for j in range(0, len(keys), 2)] + [HOME],
+                + "\n\nНажми на площадку, чтобы включить или убрать её из поиска и уведомлений. Галочка означает, что источник выбран."
+                + hint,
+                [keys[j : j + 2] for j in range(0, len(keys), 2)] + external + [HOME],
             )
         if op in ("fav", "all", "find", "mine", "fresh", "recentmine"):
             return self.results(c, op, i)
@@ -1992,10 +2049,10 @@ class Radar(Desk):
             self.upkeep()
             sending = self.notify31() or self.pump()
             for name in SOURCES:
-                if self.off(name):
+                if self.off(name) or (name == "Jobicy" and time.gmtime().tm_min == 0):
                     continue
                 if name not in tasks and (
-                    name in self.force
+                    (name in self.force and name != "Jobicy")
                     or self.scalar("select due from schedule where source=?", name)
                     <= now()
                 ):
@@ -2006,10 +2063,25 @@ class Radar(Desk):
                     next_check[name] = due
                     with self.db:
                         self.sql("REPLACE INTO schedule VALUES(?,?)", (name, due))
-                    tasks[name] = pool.submit(fetch, name)
+                    company = None
+                    if name == RUSSIA:
+                        index = self.meta("rotate35") or 0
+                        company = list(policy.COMPANIES)[index % len(policy.COMPANIES)]
+                        with self.db:
+                            self.sql(
+                                "replace into meta values('rotate35',?)", (index + 1,)
+                            )
+                    tasks[name] = pool.submit(fetch, name, company)
             for s, f in list(tasks.items()):
                 if f.done():
                     rows, status = f.result()
+                    if s == "Jobicy" and status.startswith("HTTP 429 до "):
+                        retry = min(int(status.split()[-1]), 2**62)
+                        with self.db:
+                            self.sql(
+                                "update schedule set due=max(due,?) where source=?",
+                                (retry, s),
+                            )
                     if not self.off(s):
                         self.ingest(s, rows, status)
                     print(s, status, len(rows))

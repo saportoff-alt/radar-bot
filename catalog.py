@@ -6,52 +6,36 @@ import json
 import geo
 
 EXTRA = {
-    "Freelancer.com": "https://www.freelancer.com/rss.xml",
-    "Djinni": "https://djinni.co/jobs/rss/",
     "Jobicy": "https://jobicy.com/api/v2/remote-jobs?count=50",
-    "Arbeitnow": "https://www.arbeitnow.com/api/job-board-api",
 }
-INTERVAL = {"Jobicy": 3900, "Arbeitnow": 3600, "Djinni": 900, "FL.ru": 3600}
-PROJECTS = {"Freelancehunt", "Freelancer.com", "FL.ru"}
+INTERVAL = {"Jobicy": 3900, "FL.ru": 3600}
+PROJECTS = {"FL.ru"}
 
 
 def json_feed(name, raw, clean):
+    if name != "Jobicy":
+        raise ValueError("Источник отключён")
     origin = urlsplit(EXTRA[name]).hostname
     data = json.loads(raw)
     items = []
-    for r in data["jobs" if name == "Jobicy" else "data"]:
+    for r in data["jobs"]:
         try:
             url = r["url"]
             u = urlsplit(url)
             if u.netloc != origin or u.scheme != "https" or len(url) > 900:
                 continue
-            if name == "Jobicy":
-                stamp = int(datetime.fromisoformat(r["pubDate"]).timestamp())
-                title = clean(r["jobTitle"])
-                salary = ""
-                if (
-                    r.get("salaryMin")
-                    and r.get("salaryMax")
-                    and r.get("salaryCurrency")
-                ):
-                    period = {"yearly": "год", "monthly": "мес.", "hourly": "час"}.get(
-                        r.get("salaryPeriod"), r.get("salaryPeriod") or ""
-                    )
-                    salary = (
-                        f"{r['salaryMin']}–{r['salaryMax']} {r['salaryCurrency']}"
-                        + (f" / {period}" if period else "")
-                    )
-                details = [r.get("companyName"), r.get("jobGeo"), salary]
-                body = r.get("jobExcerpt") or r.get("jobDescription", "")
-            else:
-                stamp = int(r["created_at"])
-                title = clean(r["title"])
-                details = [
-                    r.get("company_name"),
-                    r.get("location"),
-                    "Remote" if r.get("remote") else "",
-                ]
-                body = r.get("description", "")
+            stamp = int(datetime.fromisoformat(r["pubDate"]).timestamp())
+            title = clean(r["jobTitle"])
+            salary = ""
+            if r.get("salaryMin") and r.get("salaryMax") and r.get("salaryCurrency"):
+                period = {"yearly": "год", "monthly": "мес.", "hourly": "час"}.get(
+                    r.get("salaryPeriod"), r.get("salaryPeriod") or ""
+                )
+                salary = f"{r['salaryMin']}–{r['salaryMax']} {r['salaryCurrency']}" + (
+                    f" / {period}" if period else ""
+                )
+            details = [r.get("companyName"), r.get("jobGeo"), salary]
+            body = r.get("jobExcerpt") or r.get("jobDescription", "")
             desc = (
                 " · ".join(clean(x) for x in details if x) + "\n" + clean(body[:9000])
             )
