@@ -3,6 +3,7 @@
 from datetime import datetime
 from urllib.parse import urlsplit
 import json
+import geo
 
 EXTRA = {
     "Freelancer.com": "https://www.freelancer.com/rss.xml",
@@ -54,6 +55,7 @@ def json_feed(name, raw, clean):
             desc = (
                 " · ".join(clean(x) for x in details if x) + "\n" + clean(body[:9000])
             )
+            desc = geo.abroad(name, clean(details[1] or "")) + desc
             if title and 0 < stamp < 4102444800:
                 items.append((url, name, stamp, title[:240], desc[:2000]))
         except (KeyError, TypeError, ValueError, AttributeError):
@@ -184,13 +186,17 @@ TOPICS = [
         "HR и подбор",
         "рекрутер, подбор персонал, подбору персонал, hr manager, hr business partner, recruiter, talent acquisition, personalreferent",
     ),
+    ("Бухгалтер", "бухгалтер, главбух, бухгалтерский учёт, accountant, bookkeeper"),
+    ("Тракторист", "тракторист, водитель трактора, механизатор, tractor driver"),
+    ("Юрист", "юрист, юрисконсульт, юридическая консультация, lawyer, legal counsel"),
 ]
 GROUPS = [
     ("🎬 Видео и звук", [0, 10, 7, 6, 8, 3]),
     ("🎨 Дизайн", [1, 11, 12, 13, 9, 15]),
     ("💻 Разработка", [2, 16, 17, 18, 19, 20]),
     ("📣 Контент и реклама", [5, 4, 22, 23, 24, 14]),
-    ("💼 Бизнес и услуги", [21, 26, 27, 28, 29, 25]),
+    ("💼 Бизнес и услуги", [21, 26, 27, 28, 29, 25, 30, 32]),
+    ("🚜 Сельское хозяйство", [31]),
 ]
 
 RUSSIA = "Работа России"
@@ -222,8 +228,11 @@ def russian_feed(raw, clean):
                 ]
                 if v
             )
-            body = f"Создано {created:%d.%m.%Y} · {meta}\n" + clean(
-                r.get("duty") or r.get("requirements")
+            place = geo.russian(location, r.get("addresses"), clean)
+            body = (
+                f"Создано {created:%d.%m.%Y} · {meta}\n"
+                + place
+                + clean(r.get("duty") or r.get("requirements"))
             )
             if title and 0 < stamp < 4102444800:
                 items.append((url, RUSSIA, stamp, title[:240], body[:2000]))

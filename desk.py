@@ -1,4 +1,4 @@
-"""Радар 3.1. Управление в личном чате. SQL выполняет один поток."""
+"""Радар 3.4. Управление в личном чате. SQL выполняет один поток."""
 
 import time, os, json, sqlite3, secrets, re, hashlib
 from pathlib import Path
@@ -185,7 +185,14 @@ MOD.update(safety.MOD31)
 ADMIN.update(safety.ADMIN31)
 
 
-class Desk(safety.Safety):
+import donations
+import geo
+
+PUBLIC.update(donations.PUBLIC)
+ROOT.update(donations.OWNER)
+
+
+class Desk(safety.Safety, donations.Donations):
     def initdesk(self, path):
         self.path = Path(path)
         self.flow = {}
@@ -215,6 +222,8 @@ class Desk(safety.Safety):
         self.drafts = {}
         self.flowquery = {}
         self.init31()
+        self.db.executescript(donations.SCHEMA)
+        self.db.executescript(geo.SCHEMA)
 
     def scalar(self, q, *args, default=0):
         r = self.sql(q, args).fetchone()
@@ -342,9 +351,10 @@ class Desk(safety.Safety):
 
     def purge(self, c):
         self.forget31(c)
+        self.erase32(c)
         for (
             tab
-        ) in "people identity30 targets tickets casts audit users queue fav subs muted prefs options22 seen22 lists23".split():
+        ) in "people identity30 targets tickets casts audit users queue fav subs muted prefs options22 seen22 lists23 geo34".split():
             if tab == "casts":
                 self.sql(
                     "delete from targets where cid in (select id from casts where chat=?)",
@@ -389,6 +399,10 @@ class Desk(safety.Safety):
             return False
         cmd = (
             {
+                "/donate": "donate",
+                "/start radar_support": "donate",
+                "/terms": "payterms",
+                "/paysupport": "paysupport",
                 "/safety": "safetyinfo",
                 "/rules": "rules",
                 "/privacy": "privacy",
@@ -433,6 +447,8 @@ class Desk(safety.Safety):
                 "support",
                 "ask",
                 "safetyinfo",
+                "paysupport",
+                "payterms",
             )
             or self.lvl(c) == 3
             and cmd
@@ -524,6 +540,8 @@ class Desk(safety.Safety):
             return show(txt, [one("Подтверждаю", key)])
 
         approved = cmd.startswith("yes:") and old and len(old) == 4
+        if op in donations.PUBLIC | donations.OWNER:
+            return self.donations32(c, op, p, val, approved, show, prompt, confirm)
         if op in safety.PUBLIC31 | safety.MOD31 | safety.ADMIN31:
             return self.safety31(c, op, p, val, m, approved, show, prompt, confirm)
         if op in ("rules", "privacy", "agree"):
@@ -661,6 +679,7 @@ class Desk(safety.Safety):
                     [B("🌐 Площадки", "sites"), B("⚙ Настройки", "config")],
                     [B("💾 Копии", "backup"), B("🖥 Система", "system")],
                     [B("👑 Роли", "staff"), B("📋 Журнал", "log")],
+                    one("💚 Донаты", "fund32"),
                 ]
             return show(
                 f"<b>📡 РАДАР · Управление / {NAMES[role]}</b>\n\n"
@@ -679,7 +698,8 @@ class Desk(safety.Safety):
                 return self.api(
                     "sendDocument", chat_id=c, document=("Radar.xlsx", workbook(rows))
                 )
-            top = sorted(rows[13:43], key=lambda r: -r[1])[:5]
+            topics_end = 13 + len(k.TOPICS)
+            top = sorted(rows[13:topics_end], key=lambda r: -r[1])[:5]
             graph = "\n".join(
                 d
                 + "  "
@@ -691,7 +711,8 @@ class Desk(safety.Safety):
             return show(
                 "<b>Аудитория · Радар</b>\n"
                 + "\n".join(
-                    e(x) + "   " + str(n) for x, n in rows[:13] + top + rows[43:-7][:14]
+                    e(x) + "   " + str(n)
+                    for x, n in rows[:13] + top + rows[topics_end:-7][:14]
                 )
                 + "\n\nНовые профили за неделю\n"
                 + graph
@@ -1342,7 +1363,7 @@ class Desk(safety.Safety):
                 / 1048576
             )
             return show(
-                f"🖥 Радар 3.1 · {when(ts())}\nРабота {k.timedelta(seconds=ts()-self.started)}\nОЗУ процесса {ram} · CPU {cpu:.1f}% одного ядра\nБаза {mb:.2f} МБ · копия {self.backup_label}",
+                f"🖥 Радар 3.4 · {when(ts())}\nРабота {k.timedelta(seconds=ts()-self.started)}\nОЗУ процесса {ram} · CPU {cpu:.1f}% одного ядра\nБаза {mb:.2f} МБ · копия {self.backup_label}",
                 [one("Ошибки", "faults"), one("Обновить", "system")],
             )
         if op in ("backup", "copy", "restore"):
@@ -1521,6 +1542,8 @@ class Desk(safety.Safety):
             if validate(tmp, bot) != owner():
                 raise ValueError()
             tmp.executescript(safety.SCHEMA)
+            tmp.executescript(donations.SCHEMA)
+            tmp.executescript(geo.SCHEMA)
             # Preserve current controls. Reject pre-3.0 snapshots and partial migrations.
             names = {
                 x
@@ -1554,6 +1577,9 @@ class Desk(safety.Safety):
                     tmp.executemany("delete from " + table + " where chat=?", stale)
                 for t in (
                     *safety.TABLES,
+                    "geo34",
+                    "gifts32",
+                    "invoices32",
                     "identity30",
                     "people",
                     "config",
@@ -1643,6 +1669,7 @@ class Desk(safety.Safety):
             self.lastclean = ts()
             with self.db:
                 self.clean31()
+                self.clear32()
                 for t in ["tickets", "faults", "audit"]:
                     self.sql("delete from " + t + " where at<?", (ts() - 30 * DAY,))
                 self.sql("delete from lists23 where created<?", (ts() - DAY,))

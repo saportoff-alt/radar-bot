@@ -85,7 +85,8 @@ def brief(text, limit):
 
 
 def snippet23(r, n):
-    body = r[4].strip()
+    location, body = geo.display(r[1], r[4])
+    body = body.strip()
     if "\n" in body and r[1] != RUSSIA:
         head, body = body.split("\n", 1)
         body = body.strip() or head
@@ -96,6 +97,8 @@ def snippet23(r, n):
             body,
             flags=re.I,
         )
+    if location:
+        body = location + " · " + body
     return brief(body, n) or "Подробности на площадке"
 
 
@@ -366,7 +369,9 @@ def parse(source, raw):
         details = " · ".join(x for x in [field("author"), tags] if x)
         if len(details) > 145:
             details = details[:142] + "…"
-        desc = (details + "\n" + field("description")).strip()[:2000]
+        loc = field("location") or field("city")
+        prefix = geo.marker([geo.address(loc)]) if loc else ""
+        desc = (prefix + details + "\n" + field("description")).strip()[:2000]
         if 0 < stamp < 4102444800:
             result.append((url, source, stamp, title, desc))
     if not result:
@@ -374,14 +379,33 @@ def parse(source, raw):
     return result
 
 
-def fetch(source):
+def fetch_part(source, url, timeout):
     try:
-        with urlopen(SOURCES[source], timeout=40 if source == RUSSIA else 15) as r:
+        with urlopen(url, timeout=timeout) as r:
             return parse(source, r.read(8_000_001)), "OK"
     except HTTPError as exc:
         return [], "HTTP " + str(exc.code)
     except Exception as exc:
         return [], type(exc).__name__
+
+
+def fetch(source):
+    if source != RUSSIA:
+        return fetch_part(source, SOURCES[source], 15)
+    from urllib.parse import urlencode
+
+    # Публичные названия профессий, без пользовательских запросов и ID.
+    rows, status = fetch_part(source, SOURCES[source], 40)
+    combined = {row[0]: row for row in rows}
+    for title in ("Бухгалтер", "Тракторист", "Юрист"):
+        url = SOURCES[source] + "&" + urlencode({"text": title.lower()})
+        extra, error = fetch_part(source, url, 15)
+        if error != "OK":
+            print(RUSSIA, title, error)
+        for row in extra:
+            if match(row, title):
+                combined.setdefault(row[0], row)
+    return list(combined.values()), status
 
 
 from functools import lru_cache
@@ -419,6 +443,9 @@ ALIASES = [
     "поддержка пользователей,поддержки клиентов,оператор поддержки,служба поддержки,helpdesk",
     "управление проектами,менеджер продукта,проджект,project lead",
     "подбор сотрудников,кадровик,поиск персонала,hr специалист,специалист по персоналу",
+    "ведение бухгалтерии, бухучёт",
+    "машинист трактора, tractor operator",
+    "правовая консультация, юридические услуги, legal advisor",
 ]
 PRESETS = {q: i for i, (_, q) in enumerate(TOPICS)}
 
@@ -436,9 +463,29 @@ def pieces(q):
     return [s.strip() for s in q.split(",") if s.strip()]
 
 
+# Уточняем формы слов, чтобы не путать тракториста с продажей тракторов.
+PROFESSIONS = {
+    "Бухгалтер": r"(?:бухгалтер|главбух)(?:а|у|ом|е|ы|ов|ам|ами|ах)?|бухгалтерск[а-я]* учет[а-я]*|бухучет[а-я]*|ведени[ея] бухгалтерии|accountants?|bookkeepers?",
+    "Тракторист": r"тракторист(?:к[аиу]|а|у|ом|е|ы|ов|ам|ами|ах)?|(?:водител[ьяю]|машинист[ау]?) трактор[аов]*|механизатор(?:а|у|ом|е|ы|ов|ам|ами|ах)?|tractor (?:drivers?|operators?)",
+    "Юрист": r"(?:юрист|юрисконсульт)(?:а|у|ом|е|ы|ов|ам|ами|ах|к[аиу])?|(?:правов[а-я]*|юридическ[а-я]*) (?:консультаци[а-я]*|услуг[а-я]*|помощ[а-яь]*|сопровождени[а-я]*)|lawyers?|legal (?:counsel|advis[oe]rs?)",
+}
+PROF_QUERIES = {
+    norm(term): (idx, re.compile(r"(?<!\S)(?:" + PROFESSIONS[label] + r")(?!\S)"))
+    for idx, (label, query) in enumerate(TOPICS)
+    if label in PROFESSIONS
+    for term in (label, query)
+}
+ROLE_REQUEST = re.compile(
+    r"(?:нуж[а-я]*|ищ[а-я]*|требу[а-я]*|приглаша[а-я]*) (?:[а-я]+ ){0,3}$"
+)
+
+
 # Короткие слова требуют границ: java не должно срабатывать внутри javascript.
 @lru_cache(maxsize=1024)
 def pattern(query):
+    profile = PROF_QUERIES.get(norm(query.strip()))
+    if profile:
+        return profile
     i = PRESETS.get(query)
     words = pieces(query)
     if i is not None:
@@ -514,6 +561,23 @@ def text_score(raw_title, raw_desc, query):
     i, exp = pattern(query)
     title, desc = fold(raw_title), fold(raw_desc)
     h = exp.search(title)
+    if i is not None and TOPICS[i][0] in PROFESSIONS:
+        for value, points in ((title, 8), (desc, 4)):
+            for found in exp.finditer(value):
+                prefix = value[: found.start()]
+                if found.group().startswith("механизатор") and not re.search(
+                    r"\b(?:трактор|мтз|кировец|сельхоз|пахот|полев)[а-я0-9]*",
+                    title + desc,
+                ):
+                    continue
+                if re.search(
+                    r"(?:для|курс[а-я]*|удостоверени[а-я]*|обучени[а-я]*|консультаци[а-я]* с|работа с|взаимодействие с) $",
+                    prefix,
+                ):
+                    continue
+                if points == 8 or ROLE_REQUEST.search(prefix) or not prefix.strip():
+                    return points
+        return 0
     if i == 0:
         if re.search(
             r"\b(?:рассылк[а-я]*|накрут[а-я]*|продвижени[а-я]*|раскрутк[а-я]*)\b", title
@@ -649,8 +713,9 @@ def btn(label, action):
 
 MENU = [
     [btn("Лента", "all:0"), btn("🔥 За 24 ч", "fresh:0"), btn("🔎 Поиск", "search")],
-    [btn("🎯 Специальности · 30", "topics")],
+    [btn(f"🎯 Специальности · {len(TOPICS)}", "topics")],
     [btn("Мои совпадения", "mine:0"), btn("⭐ Избранное", "fav:0")],
+    [btn("📍 Местоположение", "geo")],
     [btn("Фильтры", "filters"), btn("Площадки", "status")],
     [btn("🔔 Подписки", "subs"), btn("Кабинет", "account")],
     [btn("🌙 Тихие часы", "quiet"), btn("📬 Новости", "z:news")],
@@ -659,6 +724,7 @@ MENU = [
 HOME = [btn("‹ В меню", "home")]
 
 
+import geo
 from desk import Desk
 
 
@@ -830,6 +896,7 @@ class Radar(Desk):
 
     def listing(self, c, query="", only_matches=False):
         muted = self.muted(c)
+        location = geo.get(self, c)
         p = self.pref(c)
         subs = (
             [x[0] for x in self.sql("SELECT q FROM subs WHERE chat=?", (c,))]
@@ -846,6 +913,7 @@ class Radar(Desk):
         ):
             if (
                 r[1] in muted
+                or not geo.allows(location, r)
                 or not accept(r, p)
                 or (excluded and contains_exclusion(r, excluded))
             ):
@@ -865,10 +933,17 @@ class Radar(Desk):
         title = f"В ленте   <b>{count}</b>    ·    Подписки   <b>{active}</b>"
         if not count:
             title = "Лента пуста. Проверь фильтры и состояние площадок."
+        location = geo.get(self, c)
+        if location[0]:
+            title += "\n📍 " + esc(", ".join(filter(None, location[1:])))
         caption = (
             title + "\n\nВыбери профессию для уведомлений или напиши в чат, что ищешь."
         )
-        keys = MENU + ([[btn("🛠 Администратор", "admin")]] if self.lvl(c) else [])
+        keys = (
+            MENU
+            + self.tip_button()
+            + ([[btn("🛠 Администратор", "admin")]] if self.lvl(c) else [])
+        )
         if self.cfg("welcome"):
             caption = title + "\n\n" + esc(self.cfg("welcome"))
         caption += "\n\n<i>Проверяй заказчика. Не плати за отклик.</i>"
@@ -913,7 +988,7 @@ class Radar(Desk):
         enabled = self.sql("SELECT enabled FROM users WHERE chat=?", (c,)).fetchone()[0]
         return self.say(
             c,
-            f"<b>Специальности</b>   ·   {n} из 30\n\nНажми на профессию для подписки. Повторное нажатие снимает галочку. Изменения сохраняются сразу."
+            f"<b>Специальности</b>   ·   {n} из {len(TOPICS)}\n\nНажми на профессию для подписки. Повторное нажатие снимает галочку. Изменения сохраняются сразу."
             + (
                 ""
                 if enabled
@@ -939,6 +1014,7 @@ class Radar(Desk):
         ]
         keys.extend([languages[:2], languages[2:]])
         keys += [
+            [btn(mark(geo.get(self, c)[0], "📍 Местоположение"), "geo")],
             [btn("Бюджет заказа • " + minimum("task"), "amount:task")],
             [
                 btn(mark(p["currency"] == cur, cur), "currency:" + cur)
@@ -1022,6 +1098,7 @@ class Radar(Desk):
                 (source,),
             ).fetchall()
             prefs = {c: self.pref(c) for c, _ in subs}
+            places = {c: geo.get(self, c) for c in prefs}
             excluded = {c: self.options22(c)[3] for c in prefs}
             for row in rows:
                 if row[2] < now() - int(self.cfg("days", 7)) * 86400 or self.denyrow(
@@ -1032,6 +1109,11 @@ class Radar(Desk):
                     "INSERT OR IGNORE INTO jobs(url,source,stamp,title,body) VALUES(?,?,?,?,?)",
                     row,
                 )
+                if not cur.rowcount and "📍 " in row[4]:
+                    self.sql(
+                        "UPDATE jobs SET body=? WHERE url=? AND source=? AND instr(body,'📍 ')=0",
+                        (row[4], row[0], source),
+                    )
                 if (
                     not cur.rowcount
                     or not prev
@@ -1053,6 +1135,7 @@ class Radar(Desk):
                 for chat, q in subs:
                     if (
                         match(row, q)
+                        and geo.allows(places[chat], row)
                         and accept(row, prefs[chat])
                         and not (
                             excluded[chat] and contains_exclusion(row, excluded[chat])
@@ -1150,6 +1233,9 @@ class Radar(Desk):
                 + (rub(pay) if unit == "RUB" else f"{pay} {unit}")
                 + "</b>  ·  сумма в объявлении"
             )
+        location, body = geo.display(source, body)
+        if location:
+            text += "\n" + esc(brief(location, 140))
         if body:
             body = re.sub(
                 r"^([^\n]{1,36} / [^\n]{1,36}) / (Видеомонтаж|Видеосъемка|Фотография|Дизайн)\s+",
@@ -1226,7 +1312,8 @@ class Radar(Desk):
             else []
         )
 
-    def fetch23(self, ids):
+    def fetch23(self, ids, c=None):
+        location = geo.get(self, c) if c is not None else (0,)
         byid = {}
         for start in range(0, len(ids), 400):
             chunk = ids[start : start + 400]
@@ -1235,7 +1322,8 @@ class Radar(Desk):
                 f"SELECT url,source,stamp,title,body,id FROM visible31 WHERE id IN ({refs})",
                 chunk,
             ):
-                byid[r[5]] = r
+                if geo.allows(location, r):
+                    byid[r[5]] = r
         return [byid[j] for j in ids if j in byid]
 
     def pages23(self, c, action, sid, pos):
@@ -1266,7 +1354,7 @@ class Radar(Desk):
         start = pos // PAGE * PAGE
         if action in MIME23:
             chunk = ids[pos : pos + PER_FILE]
-            rows = self.fetch23(chunk)
+            rows = self.fetch23(chunk, c)
             if len(rows) != len(chunk):
                 return self.say(
                     c,
@@ -1308,7 +1396,7 @@ class Radar(Desk):
                 )
             return
         if action == "view":
-            rows = self.fetch23([ids[pos]])
+            rows = self.fetch23([ids[pos]], c)
             backbtn = [btn("‹ К списку", cb("pg", start))]
             if not rows:
                 return self.say(c, "Объявление удалено из ленты.", [backbtn, HOME])
@@ -1325,7 +1413,7 @@ class Radar(Desk):
                 cb("view", pos),
             )
         stop = min(start + PAGE, total)
-        rows = {r[5]: r for r in self.fetch23(ids[start:stop])}
+        rows = {r[5]: r for r in self.fetch23(ids[start:stop], c)}
         parts = [f"<b>{esc(label)}</b>   ·   {start+1}–{stop} из {total}"]
         detail = []
         for index in range(start, stop):
@@ -1439,6 +1527,8 @@ class Radar(Desk):
         )
 
     def handle(self, update):
+        if "pre_checkout_query" in update:
+            return self.checkout32(update["pre_checkout_query"])
         cb = update.get("callback_query", {})
         m = cb.get("message") or update.get("message", {})
         if cb:
@@ -1449,10 +1539,13 @@ class Radar(Desk):
         if m.get("chat", {}).get("type") != "private":
             return
         c = m["chat"]["id"]
+        if not cb and ("successful_payment" in m or "refunded_payment" in m):
+            return self.payment32(m)
         text = m.get("text", "").strip()
         a = cb.get("data") or {
             "/start": "home",
             "/account": "account",
+            "/geo": "geo",
             "/filters": "filters",
             "/admin": "admin",
             "/id": "id",
@@ -1485,6 +1578,10 @@ class Radar(Desk):
         self.sql("UPDATE users SET mode='' WHERE chat=?", (c,))
         op, _, value = a.partition(":")
         val, _, back = value.partition("|")
+        if op == "geo" or (
+            mode.startswith("geo:") and not a and not text.startswith("/")
+        ):
+            return geo.screen(self, c, a, text, mode, btn, HOME, now)
         if op in ("pg", "view", "xlsx", "docx", "refresh"):
             if not re.fullmatch(r"\d{1,16}:\d{1,9}", value):
                 return self.say(c, "Повтори поиск.", MENU)
@@ -1521,7 +1618,7 @@ class Radar(Desk):
             if c != owner():
                 return self.say(c, "Проверка доступна владельцу.")
             lines = [
-                f"<b>Радар 3.1 · облако</b>",
+                f"<b>Радар 3.4 · облако</b>",
                 "Работает с "
                 + time.strftime("%d.%m %H:%M", time.localtime(self.started)),
                 "Время сервера " + time.strftime("%d.%m %H:%M"),
@@ -1567,6 +1664,7 @@ class Radar(Desk):
                 self.sql("UPDATE prefs SET currency=?,task=0 WHERE chat=?", (value, c))
             return self.filters(c)
         if a == "reset":
+            geo.save(self, c, False, [""] * 4)
             self.sql(
                 "UPDATE prefs SET lang='any',kind='all',priority=1,unknown=0,task=0,job=0,currency='RUB' WHERE chat=?",
                 (c,),
@@ -1823,11 +1921,13 @@ class Radar(Desk):
             viewed = {
                 x[0] for x in self.sql("SELECT job FROM seen22 WHERE chat=?", (c,))
             }
+            location = geo.get(self, c)
             valid = [
                 r
                 for r in rows
                 if r[5] not in viewed
                 and r[1] not in muted
+                and geo.allows(location, r)
                 and accept(r, p)
                 and not (excluded and contains_exclusion(r, excluded))
                 and matches_any(r, subs)
@@ -1928,13 +2028,19 @@ class Radar(Desk):
                     offset=offset,
                     timeout=0 if sending else 2 if busy else 12,
                     limit=20,
-                    allowed_updates=["message", "callback_query"],
+                    allowed_updates=["message", "callback_query", "pre_checkout_query"],
                 )
+                # Telegram imposes a short deadline on checkout replies.
+                for u in batch:
+                    if "pre_checkout_query" in u:
+                        with self.db:
+                            self.checkout32(u["pre_checkout_query"])
                 for u in batch:
                     with self.db:
                         try:
                             self.sql("SAVEPOINT incoming")
-                            self.handle(u)
+                            if "pre_checkout_query" not in u:
+                                self.handle(u)
                             self.sql("RELEASE incoming")
                         except TelegramError as e:
                             self.sql("RELEASE incoming")

@@ -1,5 +1,6 @@
 """Фильтры ленты, общие для поиска и уведомлений."""
 
+import geo
 import re
 from functools import lru_cache
 from catalog import PROJECTS, RUSSIA
@@ -20,7 +21,7 @@ def rub(n):
 
 @lru_cache(maxsize=5000)
 def facts(source, title, body):
-    sample = (title + " " + body[:600]).lower()
+    sample = (title + " " + geo.strip_places(body)[:600]).lower()
     cyr = len(re.findall(r"[а-яё]", sample))
     latin = len(re.findall("[a-z]", sample))
     if cyr > latin * 0.6 and cyr >= 3:
